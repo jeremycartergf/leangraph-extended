@@ -2,6 +2,7 @@
 import * as nodePath from "path";
 import { percentile } from "./percentile";
 import { durationBetween } from "./duration-between";
+import { cypherRound } from "./round";
 
 // Lazy-loaded better-sqlite3 to avoid requiring it in remote mode
 let BetterSqlite3: any = null;
@@ -438,6 +439,14 @@ function toBoolValue(x: unknown): boolean | null {
 function registerCypherFunctions(db: import("better-sqlite3").Database): void {
   db.function("cypher_duration_between", { deterministic: true }, (a: unknown, b: unknown) =>
     durationBetween(a, b),
+  );
+
+  // round(value, precision[, mode]) - see round.ts
+  db.function(
+    "cypher_round",
+    { deterministic: true, varargs: true },
+    (value: unknown, precision: unknown, mode: unknown) =>
+      cypherRound(value, precision, mode ?? undefined),
   );
 
   // percentileCont / percentileDisc as real aggregates: sort by value, skip

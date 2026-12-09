@@ -9,6 +9,7 @@ function escSqlStr(s: string | undefined): string {
 }
 
 import { percentile } from './percentile';
+import { cypherRound } from './round';
 import {
   parse,
   Query,
@@ -6536,6 +6537,15 @@ export class Executor {
         if (args.length === 0) return null;
         const value = this.evaluateExpressionInRow(args[0], row, params);
         if (typeof value !== 'number') return null;
+        if (args.length >= 2) {
+          return cypherRound(
+            value,
+            this.evaluateExpressionInRow(args[1], row, params),
+            args[2]
+              ? this.evaluateExpressionInRow(args[2], row, params)
+              : undefined,
+          );
+        }
         return Math.round(value);
       }
 

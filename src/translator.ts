@@ -9819,6 +9819,20 @@ export class Translator {
         // SQLite's ROUND uses "round half away from zero" which gives -7 for -6.5
         // We implement floor(x + 0.5) to get "round half up" semantics
         if (expr.functionName === 'ROUND') {
+          // round(x, precision[, mode]): decimal rounding in a UDF (round.ts)
+          if (expr.args && expr.args.length >= 2) {
+            const argSqls = expr.args.slice(0, 3).map((arg) => {
+              const r = this.translateFunctionArg(arg);
+              tables.push(...r.tables);
+              params.push(...r.params);
+              return r.sql;
+            });
+            return {
+              sql: `cypher_round(${argSqls.join(', ')})`,
+              tables,
+              params,
+            };
+          }
           if (expr.args && expr.args.length > 0) {
             const argResult = this.translateFunctionArg(expr.args[0]);
             tables.push(...argResult.tables);
