@@ -955,8 +955,15 @@ export class Executor {
       (usesDurationInSeconds ||
         (flags.hasUnwind && hasDistinctWith && flags.withCount >= 2));
 
+    // MATCH ... WITH <aggregate> [WHERE ...] followed by SET/DELETE: the
+    // multi-phase handler ignores WITH aggregation and its WHERE, so it would
+    // mutate every matched row. Phased execution evaluates the WITH properly.
+    const needsAggregateWithMutationPhasedExecution =
+      this.hasAggregateWithBeforeMutation(query);
+
     if (
       phases.length > 1 ||
+      needsAggregateWithMutationPhasedExecution ||
       needsMergePhasedExecution ||
       needsCreateWithPhasedExecution ||
       needsReadStatsLikePhasedExecution
@@ -1203,6 +1210,24 @@ export class Executor {
    *
    * Returns null if the query can be handled by standard SQL translation.
    */
+  /** MATCH ... WITH <aggregate> ... followed by SET/DELETE. */
+  private hasAggregateWithBeforeMutation(query: Query): boolean {
+    let sawMatch = false;
+    let sawAggregateWith = false;
+    for (const c of query.clauses) {
+      if (c.type === 'MATCH' || c.type === 'OPTIONAL_MATCH') sawMatch = true;
+      else if (
+        c.type === 'WITH' &&
+        sawMatch &&
+        c.items.some((item) => this.expressionHasAggregate(item.expression))
+      )
+        sawAggregateWith = true;
+      else if ((c.type === 'SET' || c.type === 'DELETE') && sawAggregateWith)
+        return true;
+    }
+    return false;
+  }
+
   private tryPhasedExecution(
     query: Query,
     params: Record<string, unknown>,
@@ -1277,9 +1302,13 @@ export class Executor {
       !hasMatch &&
       query.clauses.some((c) => c.type === 'SET');
 
+    const needsAggregateWithMutationPhasedExecution =
+      this.hasAggregateWithBeforeMutation(query);
+
     // If only one phase and no special combo, standard execution can handle it
     if (
       phases.length <= 1 &&
+      !needsAggregateWithMutationPhasedExecution &&
       !needsUnwindCreateSetPhasedExecution &&
       !needsMergePhasedExecution &&
       !needsCreateWithPhasedExecution &&
@@ -1296,6 +1325,7 @@ export class Executor {
       (needsVarLengthMultiMatchPhasedExecution && phases.length <= 1) ||
       (needsReadStatsLikePhasedExecution && phases.length <= 1) ||
       (needsUnwindCreateSetPhasedExecution && phases.length <= 1) ||
+      (needsAggregateWithMutationPhasedExecution && phases.length <= 1) ||
       (hasCallSubquery && phases.length <= 1)
         ? [query.clauses] // All clauses as one phase, but processed by phased executor
         : phases;
