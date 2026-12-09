@@ -6773,7 +6773,62 @@ export class Executor {
       }
 
       default:
+        // Not implemented row-wise (toInteger, toFloat, toString, round, ...):
+        // evaluate the call through the SQL translator on the argument values
+        return this.evaluateFunctionViaSql(
+          expr,
+          args.map((a) => this.evaluateExpressionInRow(a, row, params)),
+        );
+    }
+  }
+
+  /**
+   * Evaluate a scalar function call on already-evaluated argument values by
+   * translating `RETURN fn(args...)` to SQL. Returns null when the values or
+   * the function can't go through the translator.
+   */
+  private evaluateFunctionViaSql(expr: Expression, argValues: unknown[]): unknown {
+    if (!expr.functionName || this.isAggregateFunctionNode(expr)) return null;
+    const params: Record<string, unknown> = {};
+    const args: Expression[] = [];
+    for (let i = 0; i < argValues.length; i++) {
+      const v = argValues[i];
+      if (v === undefined || v === null) {
+        args.push({ type: 'literal', value: null } as Expression);
+      } else if (
+        typeof v === 'number' ||
+        typeof v === 'string' ||
+        typeof v === 'boolean'
+      ) {
+        args.push({ type: 'literal', value: v } as Expression);
+      } else if (
+        Array.isArray(v) ||
+        (typeof v === 'object' && !('__temporal_datetime' in v))
+      ) {
+        params[`__fn${i}`] = v;
+        args.push({ type: 'parameter', name: `__fn${i}` } as Expression);
+      } else {
         return null;
+      }
+    }
+    try {
+      const translation = new Translator(params).translate({
+        type: 'query',
+        clauses: [
+          {
+            type: 'RETURN',
+            items: [{ expression: { ...expr, args }, alias: 'v' }],
+          },
+        ],
+      } as unknown as Query);
+      let rows: Record<string, unknown>[] = [];
+      for (const stmt of translation.statements) {
+        rows = this.db.execute(stmt.sql, stmt.params).rows;
+      }
+      const formatted = this.formatResults(rows, translation.returnColumns);
+      return formatted[0]?.v ?? null;
+    } catch {
+      return null;
     }
   }
 
