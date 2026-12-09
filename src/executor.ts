@@ -1528,6 +1528,11 @@ export class Executor {
 
       if (clause.type === 'CALL') {
         for (const y of clause.yields || []) scope.add(y);
+        // CALL { ... RETURN x AS name } adds the subquery's outputs
+        if (clause.subquery) {
+          for (const name of this.subqueryReturnNames(clause.subquery))
+            scope.add(name);
+        }
         continue;
       }
 
@@ -1576,6 +1581,8 @@ export class Executor {
           const orderScope = new Set(scope);
           for (const item of clause.items) {
             if (item.alias) orderScope.add(item.alias);
+            else if (item.expression.type === 'variable' && item.expression.variable)
+              orderScope.add(item.expression.variable);
           }
           for (const orderItem of clause.orderBy) {
             this.validateExpressionVariablesInScope(
