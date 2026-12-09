@@ -70,6 +70,12 @@ export interface FunctionPropertyValue {
   args: PropertyValue[];
 }
 
+/** Any other expression used as a property value, e.g. {name: row[0]}. */
+export interface ExpressionPropertyValue {
+  type: 'expression';
+  expression: Expression;
+}
+
 export interface MapPropertyValue {
   type: 'map';
   properties: Record<string, PropertyValue>;
@@ -86,6 +92,7 @@ export type PropertyValue =
   | BinaryPropertyValue
   | MapPropertyValue
   | FunctionPropertyValue
+  | ExpressionPropertyValue
   | PropertyValue[];
 
 export interface WhereCondition {
@@ -349,6 +356,8 @@ export interface CallClause {
   where?: WhereCondition; // Optional WHERE filter after YIELD
   // `CALL { ... }` subquery form.
   subquery?: Query;
+  // OPTIONAL CALL { ... }: keep outer rows the subquery returns nothing for
+  optional?: boolean;
 }
 
 export interface ForeachClause {
@@ -1426,6 +1435,19 @@ export class Parser {
       case 'MATCH':
         return this.parseMatch(false);
       case 'OPTIONAL':
+        // OPTIONAL CALL { ... } (Neo4j 5) vs OPTIONAL MATCH
+        if (
+          this.tokens[this.pos + 1]?.type === 'KEYWORD' &&
+          this.tokens[this.pos + 1].value === 'CALL'
+        ) {
+          this.advance(); // consume OPTIONAL
+          const call = this.parseCall();
+          if (!call.subquery) {
+            throw new Error('OPTIONAL CALL requires a subquery: OPTIONAL CALL { ... }');
+          }
+          call.optional = true;
+          return call;
+        }
         return this.parseOptionalMatch();
       case 'MERGE':
         return this.parseMerge();
@@ -1727,12 +1749,61 @@ export class Parser {
       where = this.parseWhereCondition();
     }
 
+    where = this.hoistRuntimePropertyFilters(patterns, where);
+
     return {
       type: optional ? 'OPTIONAL_MATCH' : 'MATCH',
       patterns,
       pathExpressions: pathExpressions.length > 0 ? pathExpressions : undefined,
       where,
     };
+  }
+
+  /**
+   * `MATCH (n {k: v})` with v a variable or expression (WITH alias, UNWIND
+   * element, row[0]) is `MATCH (n) WHERE n.k = v`. Move such entries of named
+   * nodes into WHERE, where the translator and executor resolve runtime values
+   * (inline property maps only handle literals and parameters).
+   */
+  private hoistRuntimePropertyFilters(
+    patterns: (NodePattern | RelationshipPattern)[],
+    where: WhereCondition | undefined,
+  ): WhereCondition | undefined {
+    const conditions: WhereCondition[] = [];
+    const seen = new Set<NodePattern>();
+    const visit = (node: NodePattern | undefined) => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      if (!node.variable || !node.properties) return;
+      for (const [key, value] of Object.entries(node.properties)) {
+        let right: Expression | undefined;
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          const v = value as { type?: string; name?: string; expression?: Expression };
+          if (v.type === 'variable') right = { type: 'variable', variable: v.name };
+          else if (v.type === 'expression') right = v.expression;
+        }
+        if (!right) continue;
+        delete node.properties[key];
+        conditions.push({
+          type: 'comparison',
+          left: { type: 'property', variable: node.variable, property: key },
+          operator: '=',
+          right,
+        });
+      }
+      if (Object.keys(node.properties).length === 0) delete node.properties;
+    };
+    for (const pattern of patterns) {
+      if ('edge' in pattern) {
+        visit((pattern as RelationshipPattern).source);
+        visit((pattern as RelationshipPattern).target);
+      } else {
+        visit(pattern as NodePattern);
+      }
+    }
+    if (conditions.length === 0) return where;
+    const all = where ? [...conditions, where] : conditions;
+    return all.length === 1 ? all[0] : { type: 'and', conditions: all };
   }
 
   /**
@@ -2475,10 +2546,34 @@ export class Parser {
   private parseCall(): CallClause {
     this.expect('KEYWORD', 'CALL');
 
+    // Neo4j 5 variable scope clause: CALL (a, b) { ... } / CALL (*) { ... } /
+    // CALL () { ... }. Desugared to the importing-WITH form CALL { WITH a, b ... }.
+    let scopeImports: Expression[] | undefined;
+    if (this.check('LPAREN') && this.isScopeClauseAhead()) {
+      this.advance(); // consume (
+      scopeImports = [];
+      if (this.check('STAR')) {
+        this.advance();
+        scopeImports.push({ type: 'variable', variable: '*' });
+      } else if (!this.check('RPAREN')) {
+        do {
+          if (scopeImports.length > 0) this.expect('COMMA');
+          scopeImports.push({
+            type: 'variable',
+            variable: this.expectIdentifierOrKeyword(),
+          });
+        } while (this.check('COMMA'));
+      }
+      this.expect('RPAREN');
+    }
+
     // Subquery form: CALL { ... }
     if (this.check('LBRACE')) {
       this.advance(); // consume {
-      const subquery = this.parseSubqueryQuery();
+      let subquery = this.parseSubqueryQuery();
+      if (scopeImports && scopeImports.length > 0) {
+        subquery = this.prependImportingWith(subquery, scopeImports);
+      }
 
       this.expect('RBRACE');
 
@@ -2535,6 +2630,36 @@ export class Parser {
     }
 
     return { type: 'CALL', procedure: procedureName, args, yields, where };
+  }
+
+  /** `(` ... `)` immediately followed by `{`: a CALL variable scope clause. */
+  private isScopeClauseAhead(): boolean {
+    let pos = this.pos;
+    if (this.tokens[pos]?.type !== 'LPAREN') return false;
+    while (pos < this.tokens.length && this.tokens[pos].type !== 'RPAREN') pos++;
+    return this.tokens[pos + 1]?.type === 'LBRACE';
+  }
+
+  /** Put `WITH <imports>` at the start of a subquery (each UNION leg). */
+  private prependImportingWith(query: Query, imports: Expression[]): Query {
+    const first = query.clauses[0];
+    if (query.clauses.length === 1 && first?.type === 'UNION') {
+      const union = first as UnionClause;
+      return {
+        clauses: [
+          {
+            ...union,
+            left: this.prependImportingWith(union.left, imports),
+            right: this.prependImportingWith(union.right, imports),
+          },
+        ],
+      };
+    }
+    const withClause: WithClause = {
+      type: 'WITH',
+      items: imports.map((expression) => ({ expression })),
+    };
+    return { ...query, clauses: [withClause, ...query.clauses] };
   }
 
   /**
@@ -3234,6 +3359,13 @@ export class Parser {
 
     // Handle variable references (e.g., from UNWIND), property access (e.g., person.bornIn), or function calls (e.g., datetime())
     if (token.type === 'IDENTIFIER') {
+      // Indexed access (row[0], p.tags[1]): parse as a general expression
+      const startPos = this.pos;
+      if (this.isIndexedReferenceAhead()) {
+        const expression = this.parseExpression();
+        return { type: 'expression', expression };
+      }
+      this.pos = startPos;
       this.advance();
       const varName = token.value;
 
@@ -3273,6 +3405,21 @@ export class Parser {
     throw new Error(
       `Expected property value, got ${token.type} '${token.value}'`,
     );
+  }
+
+  /** IDENTIFIER (.IDENTIFIER)* followed by '[' : an indexed reference. */
+  private isIndexedReferenceAhead(): boolean {
+    let pos = this.pos;
+    if (this.tokens[pos]?.type !== 'IDENTIFIER') return false;
+    pos++;
+    while (
+      this.tokens[pos]?.type === 'DOT' &&
+      this.tokens[pos + 1] &&
+      ['IDENTIFIER', 'KEYWORD'].includes(this.tokens[pos + 1].type)
+    ) {
+      pos += 2;
+    }
+    return this.tokens[pos]?.type === 'LBRACKET';
   }
 
   private parseMapPropertyValue(): MapPropertyValue {
@@ -3417,13 +3564,37 @@ export class Parser {
         return { type: 'patternMatch', patterns };
       }
       // Otherwise parse as parenthesized condition
+      const start = this.pos;
       this.advance(); // consume (
       const condition = this.parseOrCondition(); // parse the inner condition
       this.expect('RPAREN'); // consume )
+      // `(CASE ... END) = 1`, `(a + b) * 2 > 3`: the parentheses group an
+      // operand, not the whole condition, so re-parse as a comparison.
+      if (this.isOperandContinuation()) {
+        this.pos = start;
+        return this.parseComparisonCondition();
+      }
       return condition;
     }
 
     return this.parseComparisonCondition();
+  }
+
+  /** True when the next token continues an operand (comparison/arithmetic/predicate operator). */
+  private isOperandContinuation(): boolean {
+    const t = this.peek();
+    if (
+      [
+        'EQUALS', 'NOT_EQUALS', 'LT', 'GT', 'LTE', 'GTE', 'PLUS', 'DASH',
+        'STAR', 'SLASH', 'PERCENT', 'CARET', 'REGEX_MATCH', 'LBRACKET', 'DOT',
+      ].includes(t.type)
+    ) {
+      return true;
+    }
+    return (
+      t.type === 'KEYWORD' &&
+      ['IS', 'IN', 'CONTAINS', 'STARTS', 'ENDS'].includes(t.value)
+    );
   }
 
   private parseListPredicateCondition(): WhereCondition {
@@ -4207,6 +4378,24 @@ export class Parser {
       return this.parseCaseExpression();
     }
 
+    // COUNT { (a)-[:R]->(b) } / COUNT { MATCH (a)-[:R]->(b) } subquery:
+    // the number of pattern matches, like size((a)-[:R]->(b)).
+    if (
+      token.type === 'KEYWORD' &&
+      token.value === 'COUNT' &&
+      this.tokens[this.pos + 1]?.type === 'LBRACE'
+    ) {
+      this.advance(); // COUNT
+      this.advance(); // {
+      if (this.checkKeyword('MATCH')) this.advance();
+      const patterns = this.parsePatternChain();
+      if (this.checkKeyword('WHERE')) {
+        throw new Error('COUNT { ... WHERE ... } subqueries are not supported');
+      }
+      this.expect('RBRACE');
+      return { type: 'sizePattern', patterns };
+    }
+
     // Function call: COUNT(x), id(x), count(DISTINCT x), COUNT(*)
     // Also handles list predicates: ALL(x IN list WHERE cond), ANY(...), NONE(...), SINGLE(...)
     if (token.type === 'KEYWORD' || token.type === 'IDENTIFIER') {
@@ -4504,8 +4693,9 @@ export class Parser {
     let caseExpr: Expression | undefined;
 
     // If the next token is not WHEN, it's a simple form with an expression
+    // Operand, WHEN values and results may be predicates (x < 5, n:Label, ...)
     if (!this.checkKeyword('WHEN')) {
-      caseExpr = this.parseExpression();
+      caseExpr = this.parseReturnExpression();
     }
 
     const whens: CaseWhen[] = [];
@@ -4519,7 +4709,7 @@ export class Parser {
       if (caseExpr) {
         // Simple form: CASE expr WHEN value THEN ...
         // The value is compared for equality with caseExpr
-        const whenValue = this.parseExpression();
+        const whenValue = this.parseReturnExpression();
         // Create an equality comparison condition
         condition = {
           type: 'comparison',
@@ -4533,7 +4723,7 @@ export class Parser {
       }
 
       this.expect('KEYWORD', 'THEN');
-      const result = this.parseExpression();
+      const result = this.parseReturnExpression();
 
       whens.push({ condition, result });
     }
@@ -4542,7 +4732,7 @@ export class Parser {
     let elseExpr: Expression | undefined;
     if (this.checkKeyword('ELSE')) {
       this.advance();
-      elseExpr = this.parseExpression();
+      elseExpr = this.parseReturnExpression();
     }
 
     this.expect('KEYWORD', 'END');

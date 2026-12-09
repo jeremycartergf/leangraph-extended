@@ -2591,9 +2591,9 @@ describe("Integration Tests", () => {
       const values = result.data.map((r: Record<string, unknown>) => r.x);
       expect(values).toContain(1);
       expect(values).toContain("two");
-      // SQLite stores booleans as 1/0, so true becomes 1
-      // We should have two 1s in the array now
-      expect(values.filter(v => v === 1)).toHaveLength(2);
+      // Booleans keep their type (json_each would otherwise yield 1)
+      expect(values).toContain(true);
+      expect(values.filter(v => v === 1)).toHaveLength(1);
     });
 
     it("combines UNWIND with aggregation (roundtrip test)", async () => {

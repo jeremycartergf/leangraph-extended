@@ -1,5 +1,7 @@
 // Database Wrapper for SQLite
 import * as nodePath from "path";
+import { percentile } from "./percentile";
+import { durationBetween } from "./duration-between";
 
 // Lazy-loaded better-sqlite3 to avoid requiring it in remote mode
 let BetterSqlite3: any = null;
@@ -434,6 +436,28 @@ function toBoolValue(x: unknown): boolean | null {
  * Register custom SQL functions for Cypher semantics on a database instance.
  */
 function registerCypherFunctions(db: import("better-sqlite3").Database): void {
+  db.function("cypher_duration_between", { deterministic: true }, (a: unknown, b: unknown) =>
+    durationBetween(a, b),
+  );
+
+  // percentileCont / percentileDisc as real aggregates: sort by value, skip
+  // nulls, Neo4j index rules (see percentile.ts).
+  for (const [name, mode] of [
+    ["cypher_percentile_cont", "cont"],
+    ["cypher_percentile_disc", "disc"],
+  ] as const) {
+    db.aggregate(name, {
+      start: () => ({ values: [] as unknown[], p: 0 }),
+      // better-sqlite3's typings declare step(total, next); it is variadic
+      step: ((acc: { values: unknown[]; p: number }, value: unknown, p: unknown) => {
+        acc.values.push(value);
+        acc.p = Number(p);
+      }) as any,
+      result: (acc: { values: unknown[]; p: number }) =>
+        percentile(acc.values, acc.p, mode),
+    });
+  }
+
   // cypher_not: Proper boolean negation that works with both JSON booleans and integers
   // Converts json('true')/1 -> 0, json('false')/0 -> 1, null -> null
   // Returns integers for SQLite compatibility in WHERE clauses
@@ -863,8 +887,40 @@ function registerCypherFunctions(db: import("better-sqlite3").Database): void {
         return t;
       };
 
-      const normType1 = normalizeNumericType(resolvedType1);
-      const normType2 = normalizeNumericType(resolvedType2);
+      let normType1 = normalizeNumericType(resolvedType1);
+      let normType2 = normalizeNumericType(resolvedType2);
+
+      // A runtime 0/1 can't be told apart from false/true: let the other
+      // side's static type decide (numeric or boolean), comparing as numbers.
+      const AMBIGUOUS = "unknown_number_or_boolean";
+      const coercible = (t: string) =>
+        t === "numeric" || t === "boolean" || t === AMBIGUOUS;
+      // A boolean may also arrive as JSON text 'true'/'false' (e.g. from a
+      // label predicate or comparison). If either side is statically boolean,
+      // compare as booleans.
+      const asBool = (v: unknown): boolean | undefined => {
+        if (v === true || v === 1 || v === "true") return true;
+        if (v === false || v === 0 || v === "false") return false;
+        return undefined;
+      };
+      const boolOrDynamic = (t: string) => t === "boolean" || t === "dynamic";
+      if (
+        (type1 === "boolean" || type2 === "boolean") &&
+        boolOrDynamic(type1) &&
+        boolOrDynamic(type2)
+      ) {
+        const b1 = asBool(val1);
+        const b2 = asBool(val2);
+        if (b1 === undefined || b2 === undefined) return 0;
+        return b1 === b2 ? 1 : 0;
+      }
+      if (
+        (normType1 === AMBIGUOUS || normType2 === AMBIGUOUS) &&
+        coercible(normType1) &&
+        coercible(normType2)
+      ) {
+        normType1 = normType2 = "numeric";
+      }
 
       // Different types are never equal in CASE expressions
       // (except numeric types which are comparable)

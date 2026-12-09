@@ -3608,8 +3608,8 @@ describe("CypherQueries.json Patterns", () => {
         `);
         
         expect(result.data).toHaveLength(1);
-        // Discrete percentile: index = ROUND(0.5 * 1) = 1, so returns 200 (second value)
-        expect(result.data[0].median).toBe(200);
+        // Discrete percentile (Neo4j): index = max(ceil(0.5 * 2) - 1, 0) = 0, so 100
+        expect(result.data[0].median).toBe(100);
       });
     });
 

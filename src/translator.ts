@@ -7699,6 +7699,13 @@ export class Translator {
    * keeps the -> form so strings/booleans/maps decode as before.
    */
   private numericJsonOutput(expr: Expression, sql: string): string {
+    // UNWIND element: json_each.value turns JSON true/false into 1/0, so use
+    // json_each.type to emit real JSON booleans.
+    const unwindMatch = sql.match(/^(\w+)\.value$/);
+    if (unwindMatch && this.isUnwindAlias(unwindMatch[1])) {
+      const a = unwindMatch[1];
+      return `CASE ${a}.type WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') ELSE ${sql} END`;
+    }
     const match = sql.match(/^(\w+\.properties) -> ('\$\.[^']*')$/);
     if (match) {
       const [, props, path] = match;
@@ -8661,9 +8668,11 @@ export class Translator {
             } else if (
               arg.type === 'function' ||
               arg.type === 'binary' ||
-              arg.type === 'case'
+              arg.type === 'case' ||
+              arg.type === 'propertyAccess'
             ) {
-              // Handle aggregates on expressions like sum(n.x * n.y), min(length(p)), or sum(CASE WHEN ... END)
+              // Handle aggregates on expressions like sum(n.x * n.y), min(length(p)), sum(CASE WHEN ... END)
+              // or sum(duration.inDays(a, b).days)
               const argResult = this.translateFunctionArg(arg);
               tables.push(...argResult.tables);
               params.push(...argResult.params);
@@ -8846,82 +8855,46 @@ export class Translator {
               );
             }
 
-            // Get the value expression (property access)
+            // Value expression: node properties read directly; anything else
+            // (UNWIND map access, temporal accessors, expressions) via the
+            // general translator.
             let valueExpr: string;
-            if (valueArg.type === 'property') {
-              const varInfo = this.ctx.variables.get(valueArg.variable!);
-              if (!varInfo) {
-                throw new Error(`Unknown variable: ${valueArg.variable}`);
-              }
-              tables.push(varInfo.alias);
+            const valueVarInfo =
+              valueArg.type === 'property'
+                ? this.ctx.variables.get(valueArg.variable!)
+                : undefined;
+            if (
+              valueArg.type === 'property' &&
+              valueVarInfo &&
+              !this.isUnwindAlias(valueVarInfo.alias)
+            ) {
+              tables.push(valueVarInfo.alias);
               valueExpr = `json_extract(${
-                varInfo.alias
+                valueVarInfo.alias
               }.properties, '$.${escSqlStr(valueArg.property)}')`;
             } else {
-              const argResult = this.translateFunctionArg(valueArg);
+              const argResult =
+                valueArg.type === 'propertyAccess' ||
+                valueArg.type === 'property'
+                  ? this.translateExpression(valueArg)
+                  : this.translateFunctionArg(valueArg);
               tables.push(...argResult.tables);
               params.push(...argResult.params);
               valueExpr = argResult.sql;
             }
 
-            // Get the percentile value (0-1 range)
             const percentileResult = this.translateFunctionArg(percentileArg);
-            const percentileVal = percentileResult.sql;
-
-            // We need to push the percentile parameters multiple times since the value
-            // is used in multiple places in the SQL (for bounds checking and calculation)
-
-            if (expr.functionName === 'PERCENTILEDISC') {
-              // Discrete percentile: returns actual value from sorted list at percentile position
-              // Formula: index = ROUND(percentile * (count - 1))
-              // Use a correlated subquery pattern with json_group_array
-              // Push params 3 times for the 3 uses of percentileVal
-              params.push(...percentileResult.params); // for <= 0 check
-              params.push(...percentileResult.params); // for >= 1 check
-              params.push(...percentileResult.params); // for index calculation
-              return {
-                sql: `(SELECT CASE
-  WHEN json_array_length(sv) = 0 OR sv IS NULL THEN NULL
-  WHEN ${percentileVal} <= 0 THEN json_extract(sv, '$[0]')
-  WHEN ${percentileVal} >= 1 THEN json_extract(sv, '$[' || (json_array_length(sv) - 1) || ']')
-  ELSE json_extract(sv, '$[' || CAST(ROUND(${percentileVal} * (json_array_length(sv) - 1)) AS INTEGER) || ']')
-END FROM (SELECT json_group_array(${valueExpr}) as sv))`,
-                tables,
-                params,
-              };
-            } else {
-              // Continuous percentile: interpolates between values
-              // Formula: position = percentile * (count - 1)
-              //          lower_idx = FLOOR(position), upper_idx = CEIL(position)
-              //          fraction = position - lower_idx
-              //          result = lower_val + fraction * (upper_val - lower_val)
-              // Push params 5 times for the 5 uses of percentileVal
-              params.push(...percentileResult.params); // for <= 0 check
-              params.push(...percentileResult.params); // for >= 1 check
-              params.push(...percentileResult.params); // for pos calculation
-              params.push(...percentileResult.params); // for li calculation
-              params.push(...percentileResult.params); // for ui calculation
-              return {
-                sql: `(SELECT CASE
-  WHEN json_array_length(sv) = 0 OR sv IS NULL THEN NULL
-  WHEN json_array_length(sv) = 1 THEN json_extract(sv, '$[0]')
-  WHEN ${percentileVal} <= 0 THEN json_extract(sv, '$[0]')
-  WHEN ${percentileVal} >= 1 THEN json_extract(sv, '$[' || (json_array_length(sv) - 1) || ']')
-  ELSE (
-    SELECT json_extract(sv, '$[' || li || ']') + 
-           (p - li) * (json_extract(sv, '$[' || ui || ']') - json_extract(sv, '$[' || li || ']'))
-    FROM (
-      SELECT 
-        ${percentileVal} * (json_array_length(sv) - 1) as p,
-        CAST(${percentileVal} * (json_array_length(sv) - 1) AS INTEGER) as li,
-        MIN(CAST(${percentileVal} * (json_array_length(sv) - 1) AS INTEGER) + 1, json_array_length(sv) - 1) as ui
-    )
-  )
-END FROM (SELECT json_group_array(${valueExpr}) as sv))`,
-                tables,
-                params,
-              };
-            }
+            params.push(...percentileResult.params);
+            // Aggregate UDFs (db.ts): sort by value, skip nulls, Neo4j index rules
+            const fn =
+              expr.functionName === 'PERCENTILEDISC'
+                ? 'cypher_percentile_disc'
+                : 'cypher_percentile_cont';
+            return {
+              sql: `${fn}(${valueExpr}, ${percentileResult.sql})`,
+              tables,
+              params,
+            };
           }
           throw new Error(
             `${expr.functionName} requires two arguments: value and percentile`,
@@ -9656,7 +9629,18 @@ END FROM (SELECT json_group_array(${valueExpr}) as sv))`,
                   return this.translateExpression(arg);
                 }
               }
-              return this.translateFunctionArg(arg);
+              const r = this.translateFunctionArg(arg);
+              // json_extract turns a stored JSON boolean into 1/0; keep it a
+              // JSON boolean so coalesce(n.flag, false) returns true/false.
+              const m = r.sql.match(/^json_extract\((\w+\.properties), ('\$\.[^']*')\)$/);
+              if (m) {
+                const [, props, path] = m;
+                return {
+                  ...r,
+                  sql: `CASE json_type(${props}, ${path}) WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') ELSE ${r.sql} END`,
+                };
+              }
+              return r;
             });
             for (const r of argResults) {
               tables.push(...r.tables);
@@ -10077,6 +10061,14 @@ END FROM (SELECT json_group_array(${valueExpr}) as sv))`,
         if (expr.functionName === 'SIZE') {
           if (expr.args && expr.args.length > 0) {
             const argResult = this.translateFunctionArg(expr.args[0]);
+            // toString() yields a JSON-quoted string ('"30"'): measure the text inside
+            const sizeArg = expr.args[0];
+            if (
+              sizeArg.type === 'function' &&
+              sizeArg.functionName === 'TOSTRING'
+            ) {
+              argResult.sql = `json_extract(${argResult.sql}, '$')`;
+            }
             tables.push(...argResult.tables);
             // Push params 4 times since the arg is referenced 4 times in the CASE expression
             params.push(...argResult.params);
@@ -13384,11 +13376,10 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
               ...arg1Result.params,
               ...arg2Result.params,
             );
-            // Return PT...S format (duration in seconds) - simplified implementation
+            // Neo4j decomposition (months, days, time): see duration-between.ts
+            params.length -= arg1Result.params.length + arg2Result.params.length;
             return {
-              sql:
-                `CASE WHEN ${arg1Result.sql} IS NULL OR ${arg2Result.sql} IS NULL THEN NULL ` +
-                `ELSE 'PT' || CAST((julianday(${arg2Result.sql}) - julianday(${arg1Result.sql})) * 86400 AS INTEGER) || 'S' END`,
+              sql: `cypher_duration_between(${arg1Result.sql}, ${arg2Result.sql})`,
               tables,
               params,
             };
@@ -13611,6 +13602,10 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
 
         // INDEX: list/map element access expr[index]
         if (expr.functionName === 'INDEX') {
+          // WHERE wants the element as a SQL value (->>), output wants JSON (->).
+          // One-shot: nested indexes (row[0][1]) still read JSON.
+          const indexAsValue = (this.ctx as any)._indexAsValue === true;
+          (this.ctx as any)._indexAsValue = false;
           if (expr.args && expr.args.length >= 2) {
             const listArg = expr.args[0];
             const indexArg = expr.args[1];
@@ -13651,7 +13646,9 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
               const varInfo = this.ctx.variables.get(resolvedListArg.variable);
               if (
                 varInfo &&
-                (varInfo.type === 'node' || varInfo.type === 'edge')
+                (varInfo.type === 'node' || varInfo.type === 'edge') &&
+                // UNWIND elements are registered as 'node' but may be lists
+                !this.isUnwindAlias(varInfo.alias)
               ) {
                 isContainerMap = true;
               }
@@ -13820,7 +13817,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
               ...indexResult.params,
             );
             return {
-              sql: `(${listResult.sql}) -> ('$[' || (CASE WHEN ${idxCast} < 0 THEN json_array_length(${listResult.sql}) + ${idxCast} ELSE ${idxCast} END) || ']')`,
+              sql: `(${listResult.sql}) ${indexAsValue ? '->>' : '->'} ('$[' || (CASE WHEN ${idxCast} < 0 THEN json_array_length(${listResult.sql}) + ${idxCast} ELSE ${idxCast} END) || ']')`,
               tables,
               params,
             };
@@ -14428,6 +14425,10 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
               'DATETIME',
               'LOCALDATETIME',
               'DURATION',
+              'DURATION.BETWEEN',
+              'DURATION.INMONTHS',
+              'DURATION.INDAYS',
+              'DURATION.INSECONDS',
             ].includes(fn);
           }
           if (
@@ -14477,11 +14478,32 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
 
         params.push(...objectResult.params);
 
+        const keyAccessSql = `json_extract(${objectResult.sql}, '$.${escSqlStr(
+          expr.property,
+        )}')`;
+
+        // A stored property can hold a temporal value (p.joined.year): decide
+        // at runtime — text is a temporal string, a map is a key lookup.
+        if (
+          expr.object!.type === 'property' &&
+          objectResult.params.length === 0
+        ) {
+          const temporalResult = this.translateTemporalPropertyAccess(
+            objectResult.sql,
+            expr.property!,
+          );
+          if (temporalResult) {
+            return {
+              sql: `CASE WHEN json_type(${objectResult.sql}) = 'text' THEN ${temporalResult.sql} ELSE ${keyAccessSql} END`,
+              tables,
+              params,
+            };
+          }
+        }
+
         // Access property from the result using json_extract
         return {
-          sql: `json_extract(${objectResult.sql}, '$.${escSqlStr(
-            expr.property,
-          )}')`,
+          sql: keyAccessSql,
           tables,
           params,
         };
@@ -14691,7 +14713,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
             }
 
             // For other LHS expressions
-            const leftResult = this.translateExpression(leftExpr);
+            const leftResult = this.translateValueExpression(leftExpr);
             tables.push(...leftResult.tables);
             // IMPORTANT: params order must match SQL placeholder order
             // SQL: json_each(?) ... ${leftResult.sql}
@@ -14735,7 +14757,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
 
           // Simple scalar values - use json_each with cypher_bool_eq for type-safe comparison
           // This handles cases where LHS is json('true') (string) and RHS values are integers (1, 0)
-          const leftResult = this.translateExpression(leftExpr);
+          const leftResult = this.translateValueExpression(leftExpr);
           tables.push(...leftResult.tables);
           const rhsJson = JSON.stringify(values);
           // Wrap left side in extra parentheses to ensure correct precedence (e.g., NOT has lower precedence than IN in SQL)
@@ -14798,7 +14820,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
                 };
               }
 
-              const leftResult = this.translateExpression(leftExpr);
+              const leftResult = this.translateValueExpression(leftExpr);
               tables.push(...leftResult.tables);
               params.push(...leftResult.params);
               params.push(rhsJson);
@@ -14810,7 +14832,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
             }
 
             // Simple scalar LHS and values
-            const leftResult = this.translateExpression(leftExpr);
+            const leftResult = this.translateValueExpression(leftExpr);
             tables.push(...leftResult.tables);
             params.push(...leftResult.params);
             const placeholders = paramValue.map(() => '?').join(', ');
@@ -14851,7 +14873,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
         // For complex LHS types (non-literal arrays/objects) without null, use json() comparison
         // Note: In the SQL, listResult comes before leftResult, so params order: listResult, leftResult
         if (leftIsComplex && !leftHasNull) {
-          const leftResult = this.translateExpression(leftExpr);
+          const leftResult = this.translateValueExpression(leftExpr);
           tables.push(...leftResult.tables);
           params.push(...listResult.params);
           params.push(...leftResult.params);
@@ -14864,7 +14886,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
 
         // For scalar LHS or LHS with null, use simple IN clause which handles int/float equality correctly
         // Note: In the SQL, leftResult comes before listResult, so params order: leftResult, listResult
-        const leftResult = this.translateExpression(leftExpr);
+        const leftResult = this.translateValueExpression(leftExpr);
         tables.push(...leftResult.tables);
         params.push(...leftResult.params);
         params.push(...listResult.params);
@@ -14887,8 +14909,8 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
         // This distinguishes actual strings from serialized arrays/objects (which are text but json_valid)
         const leftExpr = expr.left!;
         const rightExpr = expr.right!;
-        const leftResult = this.translateExpression(leftExpr);
-        const rightResult = this.translateExpression(rightExpr);
+        const leftResult = this.translateValueExpression(leftExpr);
+        const rightResult = this.translateValueExpression(rightExpr);
         const tables = [...leftResult.tables, ...rightResult.tables];
 
         // Helper to build "is true string" check
@@ -15164,8 +15186,8 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
       return temporalDuration;
     }
 
-    const leftResult = this.translateExpression(expr.left!);
-    const rightResult = this.translateExpression(expr.right!);
+    const leftResult = this.translateValueExpression(expr.left!);
+    const rightResult = this.translateValueExpression(expr.right!);
 
     tables.push(...leftResult.tables, ...rightResult.tables);
     params.push(...leftResult.params, ...rightResult.params);
@@ -16459,6 +16481,11 @@ FROM __bin_l, __bin_r)`,
     return sql;
   }
 
+  /** UNWIND variables are registered as type 'node' with a marker; detect them. */
+  private isUnwindAlias(alias: string | undefined): boolean {
+    return !!alias && !!(this.ctx as any)[`unwind_${alias}`];
+  }
+
   private translateComparisonExpression(expr: Expression): {
     sql: string;
     tables: string[];
@@ -16482,7 +16509,11 @@ FROM __bin_l, __bin_r)`,
       let leftSql: string;
       if (expr.left?.type === 'variable') {
         const varInfo = this.ctx.variables.get(expr.left.variable!);
-        if (varInfo && (varInfo.type === 'node' || varInfo.type === 'edge')) {
+        if (
+          varInfo &&
+          (varInfo.type === 'node' || varInfo.type === 'edge') &&
+          !this.isUnwindAlias(varInfo.alias)
+        ) {
           leftSql = `${varInfo.alias}.id`;
         } else {
           leftSql = this.wrapForComparison(expr.left!, leftResult.sql);
@@ -16672,7 +16703,29 @@ FROM __bin_l, __bin_r)`,
     };
   }
 
+  /**
+   * A WITH alias of a property is inlined as `X.properties -> '$.p'` (JSON
+   * text, quotes included) for output. Where the alias is used as a value,
+   * read it with json_extract like a direct property.
+   */
+  private aliasValueSql(expr: Expression, sql: string): string {
+    if (expr.type !== 'variable') return sql;
+    const m = sql.match(/^(\w+\.properties) -> ('\$\.[^']*')$/);
+    return m ? `json_extract(${m[1]}, ${m[2]})` : sql;
+  }
+
+  /** translateExpression for an operand consumed as a value (see aliasValueSql). */
+  private translateValueExpression(expr: Expression): {
+    sql: string;
+    tables: string[];
+    params: unknown[];
+  } {
+    const r = this.translateExpression(expr);
+    return { ...r, sql: this.aliasValueSql(expr, r.sql) };
+  }
+
   private wrapForComparison(expr: Expression, sql: string): string {
+    sql = this.aliasValueSql(expr, sql);
     // For property access, use json_extract to get proper value for comparison
     if (expr.type === 'property') {
       const varInfo = this.ctx.variables.get(expr.variable!);
@@ -18895,8 +18948,18 @@ FROM __bin_l, __bin_r)`,
   } {
     switch (condition.type) {
       case 'comparison': {
-        const left = this.translateWhereExpression(condition.left!);
-        const right = this.translateWhereExpression(condition.right!);
+        // COALESCE compared with a number: keep its booleans as JSON text so
+        // coalesce(n.flag, 0) = 0 is false for a stored false (false <> 0).
+        const isCoalesce = (e?: Expression) =>
+          e?.type === 'function' && e.functionName === 'COALESCE';
+        const isNumberLiteral = (e?: Expression) =>
+          e?.type === 'literal' && typeof e.value === 'number';
+        const translateSide = (e: Expression, other?: Expression) =>
+          isCoalesce(e) && isNumberLiteral(other)
+            ? this.translateExpression(e)
+            : this.translateWhereExpression(e);
+        const left = translateSide(condition.left!, condition.right);
+        const right = translateSide(condition.right!, condition.left);
 
         // For ordering operators, use Cypher-compliant type-aware comparison
         const orderingOps: Record<string, string> = {
@@ -19098,6 +19161,14 @@ FROM __bin_l, __bin_r)`,
         }
 
         const expr = this.translateWhereExpression(condition.left!);
+        if (exprToCheck.type === 'case') {
+          // CASE yields JSON text 'true'/'false', which SQLite treats as falsy:
+          // convert to a SQL boolean (evaluated once in a scalar subquery).
+          return {
+            sql: `(SELECT CASE WHEN __c = 'true' THEN 1 WHEN __c = 'false' THEN 0 ELSE __c END FROM (SELECT ${expr.sql} AS __c))`,
+            params: expr.params,
+          };
+        }
         return expr;
       }
 
@@ -20340,7 +20411,19 @@ FROM __bin_l, __bin_r)`,
 
       case 'function': {
         // Delegate to translateExpression for functions
+        if (expr.functionName === 'INDEX') {
+          (this.ctx as any)._indexAsValue = true;
+        }
         const result = this.translateExpression(expr);
+        (this.ctx as any)._indexAsValue = false;
+        if (expr.functionName === 'COALESCE') {
+          // COALESCE keeps JSON booleans ('true'/'false' text) for output; in
+          // WHERE booleans are SQL 1/0 (like literals), so convert back.
+          return {
+            sql: `(SELECT CASE WHEN __b = 'true' THEN 1 WHEN __b = 'false' THEN 0 ELSE __b END FROM (SELECT ${result.sql} AS __b))`,
+            params: result.params,
+          };
+        }
         return { sql: result.sql, params: result.params };
       }
 
@@ -20537,7 +20620,11 @@ FROM __bin_l, __bin_r)`,
               if (!originalExpr) {
                 throw new Error(`Unknown variable: ${aliasName}`);
               }
-              return this.translateExpression(originalExpr);
+              // A property alias is a value here: read it like n.prop
+              // (json_extract), not as JSON output text ('"Alice"').
+              return originalExpr.type === 'property'
+                ? this.translateFunctionArg(originalExpr)
+                : this.translateExpression(originalExpr);
             } finally {
               selfRefDepths.delete(aliasName);
               if (selfRefDepths.size === 0) {
@@ -20555,7 +20642,9 @@ FROM __bin_l, __bin_r)`,
           if (previousExpr) {
             selfRefDepths.set(aliasName, nextDepth);
             try {
-              return this.translateExpression(previousExpr);
+              return previousExpr.type === 'property'
+                ? this.translateFunctionArg(previousExpr)
+                : this.translateExpression(previousExpr);
             } finally {
               selfRefDepths.set(aliasName, currentDepth);
             }

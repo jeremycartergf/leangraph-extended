@@ -2287,9 +2287,9 @@ describe("Translator", () => {
 
       expect(result.statements).toHaveLength(1);
       const sql = result.statements[0].sql;
-      // Should generate SQL that computes discrete percentile
+      // Should generate SQL that computes discrete percentile (aggregate UDF)
       expect(sql).toContain("json_extract");
-      expect(sql).toContain("json_group_array");
+      expect(sql).toContain("cypher_percentile_disc(");
       expect(result.returnColumns).toEqual(["median"]);
     });
 
@@ -2340,7 +2340,7 @@ describe("Translator", () => {
       expect(result.statements).toHaveLength(1);
       const sql = result.statements[0].sql;
       // Should generate aggregate function SQL
-      expect(sql).toContain("json_group_array");
+      expect(sql).toContain("cypher_percentile_disc(");
     });
   });
 

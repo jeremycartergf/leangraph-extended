@@ -8,6 +8,7 @@ function escSqlStr(s: string | undefined): string {
   return (s || '').replace(/'/g, "''");
 }
 
+import { percentile } from './percentile';
 import {
   parse,
   Query,
@@ -963,9 +964,10 @@ export class Executor {
       return 'PHASED';
     }
 
-    // 2. UNWIND_CREATE - UNWIND + CREATE without MATCH
+    // 2. UNWIND_CREATE - UNWIND + CREATE without MATCH. The UNWIND_CREATE
+    // handler ignores SET clauses, so per-row SET goes to phased execution.
     if (flags.hasUnwind && flags.hasCreate && !flags.hasMatch) {
-      return 'UNWIND_CREATE';
+      return flags.hasSet ? 'PHASED' : 'UNWIND_CREATE';
     }
 
     // 3. UNWIND_MERGE - UNWIND + MERGE without MATCH or CREATE
@@ -1268,9 +1270,17 @@ export class Executor {
     const needsCreateWithPhasedExecution =
       hasCreate && hasWithClause && !hasMatch;
 
+    // UNWIND + CREATE + SET: SET must be evaluated per UNWIND row
+    const needsUnwindCreateSetPhasedExecution =
+      hasUnwind &&
+      hasCreate &&
+      !hasMatch &&
+      query.clauses.some((c) => c.type === 'SET');
+
     // If only one phase and no special combo, standard execution can handle it
     if (
       phases.length <= 1 &&
+      !needsUnwindCreateSetPhasedExecution &&
       !needsMergePhasedExecution &&
       !needsCreateWithPhasedExecution &&
       !needsReadStatsLikePhasedExecution &&
@@ -1285,6 +1295,7 @@ export class Executor {
       (needsMergePhasedExecution && phases.length <= 1) ||
       (needsVarLengthMultiMatchPhasedExecution && phases.length <= 1) ||
       (needsReadStatsLikePhasedExecution && phases.length <= 1) ||
+      (needsUnwindCreateSetPhasedExecution && phases.length <= 1) ||
       (hasCallSubquery && phases.length <= 1)
         ? [query.clauses] // All clauses as one phase, but processed by phased executor
         : phases;
@@ -2455,9 +2466,10 @@ export class Executor {
   private isAggregateFunctionNode(expr: Expression): boolean {
     return (
       expr.type === 'function' &&
-      ['COLLECT', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(
-        expr.functionName?.toUpperCase() || '',
-      )
+      [
+        'COLLECT', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX',
+        'PERCENTILECONT', 'PERCENTILEDISC',
+      ].includes(expr.functionName?.toUpperCase() || '')
     );
   }
 
@@ -3441,6 +3453,17 @@ export class Executor {
         subContext = this.executeClause(subClause, subContext, params);
       }
 
+      // OPTIONAL CALL: an outer row the subquery returns nothing for is kept,
+      // with the subquery's returned variables set to null.
+      if (subContext.rows.length === 0 && clause.optional) {
+        const merged = new Map(outerRow);
+        for (const name of this.subqueryReturnNames(clause.subquery)) {
+          if (!merged.has(name)) merged.set(name, null);
+        }
+        outputRows.push(merged);
+        continue;
+      }
+
       // Subquery call is row-expanding: each returned row yields one outer row.
       for (const subRow of subContext.rows) {
         const merged = new Map(outerRow);
@@ -3453,6 +3476,17 @@ export class Executor {
 
     newContext.rows = outputRows;
     return newContext;
+  }
+
+  /** Column names a CALL subquery returns (its final RETURN, first UNION leg). */
+  private subqueryReturnNames(query: Query): string[] {
+    const last = query.clauses[query.clauses.length - 1];
+    if (!last) return [];
+    if (last.type === 'UNION') return this.subqueryReturnNames(last.left);
+    if (last.type !== 'RETURN') return [];
+    return last.items.map(
+      (item) => item.alias || this.getExpressionName(item.expression),
+    );
   }
 
   /**
@@ -5167,6 +5201,12 @@ export class Executor {
       // For each group, compute aggregates and produce output row
       const outputRows: Array<Map<string, unknown>> = [];
 
+      // Cypher: with no grouping keys, aggregating zero rows still yields one
+      // row (count(*) => 0, collect(x) => []), e.g. inside a correlated CALL.
+      if (groups.size === 0 && groupingItems.length === 0) {
+        groups.set('{}', []);
+      }
+
       for (const [groupKey, groupRows] of groups) {
         const outputRow = new Map<string, unknown>();
 
@@ -5296,7 +5336,9 @@ export class Executor {
   ): PhaseContext {
     for (const row of context.rows) {
       for (const assignment of clause.assignments) {
-        const nodeId = row.get(assignment.variable) as string;
+        // The row may hold an id string or a node object (e.g. after CREATE)
+        const rowValue = row.get(assignment.variable);
+        const nodeId = this.extractNodeId(rowValue);
         if (!nodeId) continue;
 
         if (assignment.property && assignment.value) {
@@ -5313,6 +5355,10 @@ export class Executor {
           );
           // Invalidate cache after UPDATE
           this.invalidatePropertyCache(nodeId);
+          // Keep an in-row node object in step so later clauses see the value
+          if (rowValue && typeof rowValue === 'object') {
+            (rowValue as Record<string, unknown>)[assignment.property] = value;
+          }
         }
       }
     }
@@ -5361,6 +5407,14 @@ export class Executor {
     row: Map<string, unknown>,
     params: Record<string, unknown>,
   ): unknown {
+    // ExpressionPropertyValue ({k: row[0]}) wraps a plain Expression
+    if ((expr as { type: string }).type === 'expression') {
+      return this.evaluateExpressionInRow(
+        (expr as unknown as { expression: Expression }).expression,
+        row,
+        params,
+      );
+    }
     switch (expr.type) {
       case 'literal':
         return expr.value;
@@ -6899,6 +6953,20 @@ export class Executor {
         return values.filter((value) => {
           return value !== null && value !== undefined;
         }).length;
+      }
+
+      case 'PERCENTILECONT':
+      case 'PERCENTILEDISC': {
+        if (args.length < 2) return null;
+        const values = rows.map((row) =>
+          this.evaluateExpressionInRow(args[0], row, params),
+        );
+        const p = Number(
+          rows.length > 0
+            ? this.evaluateExpressionInRow(args[1], rows[0], params)
+            : this.evaluateExpressionInRow(args[1], new Map(), params),
+        );
+        return percentile(values, p, funcName === 'PERCENTILEDISC' ? 'disc' : 'cont');
       }
 
       case 'SUM': {
@@ -8872,9 +8940,11 @@ export class Executor {
     if (expr.type === 'property') {
       const obj = row[expr.variable!];
       if (obj && typeof obj === 'object' && expr.property) {
-        return (obj as Record<string, unknown>)[expr.property];
+        return (obj as Record<string, unknown>)[expr.property] ?? null;
       }
-      return null;
+      if (obj === null || obj === undefined) return null;
+      // Node id / JSON string: let the full evaluator resolve it
+      return this.evaluateExpressionInRow(expr, new Map(Object.entries(row)), params);
     }
     if (expr.type === 'function') {
       // Handle functions - convert row to Map for evaluateFunctionInRow
@@ -8927,8 +8997,8 @@ export class Executor {
       }
       return null;
     }
-    // Default null for unsupported expressions
-    return null;
+    // Everything else (case, comparison, labelPredicate, ...): full evaluator
+    return this.evaluateExpressionInRow(expr, new Map(Object.entries(row)), params);
   }
 
   /**
@@ -9564,6 +9634,13 @@ export class Executor {
         right?: unknown;
       };
 
+      if (typedValue.type === 'expression') {
+        return this.evaluateExpressionInRow(
+          typedValue as unknown as Expression,
+          new Map(Object.entries(unwindContext)),
+          params,
+        );
+      }
       if (typedValue.type === 'parameter' && typedValue.name) {
         return params[typedValue.name];
       } else if (typedValue.type === 'variable' && typedValue.name) {
