@@ -8292,6 +8292,42 @@ export class Translator {
       }
 
       case 'function': {
+        // Aggregating a WITH alias (WITH p.age AS age RETURN sum(age)):
+        // aggregate the aliased expression itself
+        if (
+          ['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'STDEV', 'STDEVP'].includes(
+            expr.functionName || '',
+          ) &&
+          expr.args?.length === 1 &&
+          expr.args[0].type === 'variable'
+        ) {
+          const aliasName = expr.args[0].variable!;
+          const aliased = this.lookupWithAliasExpression(aliasName, 0);
+          if (
+            aliased &&
+            !(aliased.type === 'variable' && aliased.variable === aliasName) &&
+            !this.isAggregateExpression(aliased)
+          ) {
+            return this.translateExpression({ ...expr, args: [aliased] });
+          }
+          // A renamed UNWIND variable (UNWIND l AS x WITH x AS s): aggregate
+          // the UNWIND variable itself so its value (not its row id) is used
+          const varInfo = this.ctx.variables.get(aliasName);
+          if (varInfo && this.isUnwindAlias(varInfo.alias)) {
+            const unwindClause = (
+              (this.ctx as any).unwindClauses as
+                | Array<{ alias: string; variable: string }>
+                | undefined
+            )?.find((u) => u.alias === varInfo.alias);
+            if (unwindClause && unwindClause.variable !== aliasName) {
+              return this.translateExpression({
+                ...expr,
+                args: [{ type: 'variable', variable: unwindClause.variable }],
+              });
+            }
+          }
+        }
+
         if (expr.functionName === 'COUNT') {
           if (expr.args && expr.args.length > 0) {
             const arg = expr.args[0];
