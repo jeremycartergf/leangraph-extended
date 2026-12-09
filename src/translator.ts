@@ -19610,6 +19610,33 @@ FROM __bin_l, __bin_r)`,
               conditions.push(reachSql);
             }
           }
+
+          // The CTE starts at one hop, so a zero lower bound also has to accept
+          // the source node itself as the endpoint.
+          if (minHops === 0) {
+            const reachSql = conditions.pop()!;
+            const zeroOnly = rel.edge.maxHops === 0;
+            if (zeroOnly && endpointFilter) {
+              // The reach SQL is dropped, so drop its endpoint params too
+              params.splice(params.length - endpointFilter.params.length);
+            }
+            let zeroHopSql: string;
+            if (targetIsAnonymous) {
+              const selfFilter = this.generateAnonymousTargetFilter(
+                rel.target,
+                `${sourceInfo.alias}.id`,
+              );
+              zeroHopSql = selfFilter ? selfFilter.sql : '1';
+              if (selfFilter) params.push(...selfFilter.params);
+            } else {
+              zeroHopSql = `${targetInfo!.alias}.id = ${sourceInfo.alias}.id`;
+            }
+            conditions.push(
+              zeroOnly
+                ? `(${zeroHopSql})`
+                : `(${reachSql} OR ${zeroHopSql})`,
+            );
+          }
         } else {
           // Single-hop relationship
           const edgeAlias = `e${this.ctx.aliasCounter++}`;
