@@ -18,6 +18,7 @@ import {
   MergeClause,
   SetClause,
   DeleteClause,
+  RemoveClause,
   ReturnClause,
   WithClause,
   UnwindClause,
@@ -958,12 +959,13 @@ export class Executor {
     // MATCH ... WITH <aggregate> [WHERE ...] followed by SET/DELETE: the
     // multi-phase handler ignores WITH aggregation and its WHERE, so it would
     // mutate every matched row. Phased execution evaluates the WITH properly.
-    const needsAggregateWithMutationPhasedExecution =
-      this.hasAggregateWithBeforeMutation(query);
+    const needsPerRowMutationPhasedExecution =
+      this.hasAggregateWithBeforeMutation(query) ||
+      query.clauses.some((c) => c.type === 'REMOVE');
 
     if (
       phases.length > 1 ||
-      needsAggregateWithMutationPhasedExecution ||
+      needsPerRowMutationPhasedExecution ||
       needsMergePhasedExecution ||
       needsCreateWithPhasedExecution ||
       needsReadStatsLikePhasedExecution
@@ -1302,13 +1304,14 @@ export class Executor {
       !hasMatch &&
       query.clauses.some((c) => c.type === 'SET');
 
-    const needsAggregateWithMutationPhasedExecution =
-      this.hasAggregateWithBeforeMutation(query);
+    const needsPerRowMutationPhasedExecution =
+      this.hasAggregateWithBeforeMutation(query) ||
+      query.clauses.some((c) => c.type === 'REMOVE');
 
     // If only one phase and no special combo, standard execution can handle it
     if (
       phases.length <= 1 &&
-      !needsAggregateWithMutationPhasedExecution &&
+      !needsPerRowMutationPhasedExecution &&
       !needsUnwindCreateSetPhasedExecution &&
       !needsMergePhasedExecution &&
       !needsCreateWithPhasedExecution &&
@@ -1325,7 +1328,7 @@ export class Executor {
       (needsVarLengthMultiMatchPhasedExecution && phases.length <= 1) ||
       (needsReadStatsLikePhasedExecution && phases.length <= 1) ||
       (needsUnwindCreateSetPhasedExecution && phases.length <= 1) ||
-      (needsAggregateWithMutationPhasedExecution && phases.length <= 1) ||
+      (needsPerRowMutationPhasedExecution && phases.length <= 1) ||
       (hasCallSubquery && phases.length <= 1)
         ? [query.clauses] // All clauses as one phase, but processed by phased executor
         : phases;
@@ -2783,6 +2786,8 @@ export class Executor {
         return this.executeSetClause(clause, newContext, params);
       case 'DELETE':
         return this.executeDeleteClause(clause, newContext, params);
+      case 'REMOVE':
+        return this.executeRemoveClause(clause, newContext);
       default:
         // For unsupported clause types, return context unchanged
         return context;
@@ -5397,6 +5402,67 @@ export class Executor {
   }
 
   /**
+   * Execute REMOVE clause (properties and labels) per row
+   */
+  private executeRemoveClause(
+    clause: RemoveClause,
+    context: PhaseContext,
+  ): PhaseContext {
+    for (const row of context.rows) {
+      for (const item of clause.items) {
+        const rowValue = row.get(item.variable);
+        const id = this.extractNodeId(rowValue);
+        if (!id) continue; // null (e.g. OPTIONAL MATCH miss) is ignored
+
+        if (item.labels && item.labels.length > 0) {
+          this.db.execute(
+            `UPDATE nodes SET label = (
+              SELECT json_group_array(value) FROM (
+                SELECT value FROM json_each(nodes.label)
+                WHERE value NOT IN (SELECT value FROM json_each(?))
+                ORDER BY value
+              )
+            ) WHERE id = ?`,
+            [JSON.stringify(item.labels), id],
+          );
+          this.invalidatePropertyCache(id);
+          continue;
+        }
+
+        if (!item.property) continue;
+        const path = `'$.${escSqlStr(item.property)}'`;
+        const result = this.db.execute(
+          `UPDATE nodes SET properties = json_remove(properties, ${path}) WHERE id = ?`,
+          [id],
+        );
+        if (result.changes === 0) {
+          this.db.execute(
+            `UPDATE edges SET properties = json_remove(properties, ${path}) WHERE id = ?`,
+            [id],
+          );
+        }
+        this.invalidatePropertyCache(id);
+
+        // Keep an in-row value in step so later clauses don't see the property
+        if (rowValue && typeof rowValue === 'object') {
+          delete (rowValue as Record<string, unknown>)[item.property];
+        } else if (typeof rowValue === 'string') {
+          try {
+            const parsed = JSON.parse(rowValue);
+            if (parsed && typeof parsed === 'object') {
+              delete parsed[item.property];
+              row.set(item.variable, JSON.stringify(parsed));
+            }
+          } catch {
+            // Plain id string: later reads go to the database
+          }
+        }
+      }
+    }
+    return context;
+  }
+
+  /**
    * Execute DELETE clause
    */
   private executeDeleteClause(
@@ -6519,6 +6585,52 @@ export class Executor {
           return String(arg);
         }
         throw new Error('duration() requires an argument');
+      }
+
+      case 'KEYS':
+      case 'LABELS': {
+        if (args.length === 0) return null;
+        const val = this.evaluateExpressionInRow(args[0], row, params);
+        if (val === null || val === undefined) return null;
+
+        // Nodes/relationships: read the stored entity (in-row copies may be
+        // stale after SET/REMOVE)
+        const id = this.extractNodeId(val);
+        if (typeof id === 'string') {
+          const node = this.db.execute(
+            'SELECT label, properties FROM nodes WHERE id = ?',
+            [id],
+          );
+          const entity =
+            node.rows[0] ??
+            (funcName === 'KEYS'
+              ? this.db.execute('SELECT properties FROM edges WHERE id = ?', [
+                  id,
+                ]).rows[0]
+              : undefined);
+          if (entity) {
+            if (funcName === 'LABELS') {
+              const labels = JSON.parse(String(entity.label ?? '[]'));
+              return Array.isArray(labels) ? labels : [labels];
+            }
+            return Object.keys(JSON.parse(String(entity.properties ?? '{}')));
+          }
+        }
+
+        if (funcName === 'KEYS') {
+          let map: unknown = val;
+          if (typeof map === 'string') {
+            try {
+              map = JSON.parse(map);
+            } catch {
+              return null;
+            }
+          }
+          if (map && typeof map === 'object' && !Array.isArray(map)) {
+            return Object.keys(map).filter((k) => !k.startsWith('_nf_'));
+          }
+        }
+        return null;
       }
 
       default:
