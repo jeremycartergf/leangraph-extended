@@ -17,6 +17,7 @@ import {
   CreateClause,
   MergeClause,
   SetClause,
+  SetAssignment,
   DeleteClause,
   RemoveClause,
   ReturnClause,
@@ -256,6 +257,8 @@ interface QueryFlags {
 
 export class Executor {
   private db: GraphDatabase;
+  /** Rows whose MERGE created (rather than matched) the pattern, for ON CREATE SET */
+  private mergeCreatedRows = new WeakSet<Map<string, unknown>>();
   private propertyCache = new Map<string, Record<string, unknown>>();
   private edgePropertyCache = new Map<string, Record<string, unknown>>();
   // Cache for node labels, keyed by _nf_id - populated by getNodeLabels
@@ -961,6 +964,7 @@ export class Executor {
     // mutate every matched row. Phased execution evaluates the WITH properly.
     const needsPerRowMutationPhasedExecution =
       this.hasAggregateWithBeforeMutation(query) ||
+      this.hasMergeWithStandaloneSet(query) ||
       query.clauses.some((c) => c.type === 'REMOVE');
 
     if (
@@ -1212,6 +1216,44 @@ export class Executor {
    *
    * Returns null if the query can be handled by standard SQL translation.
    */
+  /**
+   * MERGE followed by a standalone SET that phased execution can run per row:
+   * node MERGEs, or relationship MERGEs whose endpoints are already bound.
+   */
+  private hasMergeWithStandaloneSet(query: Query): boolean {
+    const bound = new Set<string>();
+    let sawMerge = false;
+    let hasSetAfterMerge = false;
+    for (const c of query.clauses) {
+      if (c.type === 'MERGE') {
+        if (c.pathExpressions && c.pathExpressions.length > 0) return false;
+        for (const p of c.patterns) {
+          if (this.isRelationshipPattern(p)) {
+            const rel = p as RelationshipPattern;
+            if (
+              !rel.source.variable ||
+              !rel.target.variable ||
+              !bound.has(rel.source.variable) ||
+              !bound.has(rel.target.variable)
+            )
+              return false;
+          }
+          this.collectVariablesFromPattern(p, bound);
+        }
+        sawMerge = true;
+      } else if (
+        c.type === 'MATCH' ||
+        c.type === 'OPTIONAL_MATCH' ||
+        c.type === 'CREATE'
+      ) {
+        for (const p of c.patterns) this.collectVariablesFromPattern(p, bound);
+      } else if (c.type === 'SET' && sawMerge) {
+        hasSetAfterMerge = true;
+      }
+    }
+    return hasSetAfterMerge;
+  }
+
   /** MATCH ... WITH <aggregate> ... followed by SET/DELETE. */
   private hasAggregateWithBeforeMutation(query: Query): boolean {
     let sawMatch = false;
@@ -1306,6 +1348,7 @@ export class Executor {
 
     const needsPerRowMutationPhasedExecution =
       this.hasAggregateWithBeforeMutation(query) ||
+      this.hasMergeWithStandaloneSet(query) ||
       query.clauses.some((c) => c.type === 'REMOVE');
 
     // If only one phase and no special combo, standard execution can handle it
@@ -2878,6 +2921,16 @@ export class Executor {
       }
     }
 
+    // ON CREATE SET / ON MATCH SET, per merged row
+    if (clause.onCreateSet || clause.onMatchSet) {
+      for (const row of newRows) {
+        const assignments = this.mergeCreatedRows.has(row)
+          ? clause.onCreateSet
+          : clause.onMatchSet;
+        if (assignments) this.applySetAssignmentsToRow(assignments, row, params);
+      }
+    }
+
     // Handle path expressions - build path objects from the merged patterns
     if (clause.pathExpressions && clause.pathExpressions.length > 0) {
       for (const row of newRows) {
@@ -3042,6 +3095,7 @@ export class Executor {
         globalContext.nodeIds.set(pattern.variable, id);
       }
 
+      this.mergeCreatedRows.add(outputRow);
       return [outputRow];
     }
   }
@@ -3207,6 +3261,7 @@ export class Executor {
         globalContext.edgeIds.set(pattern.edge.variable, edgeId);
       }
 
+      this.mergeCreatedRows.add(outputRow);
       return [outputRow];
     }
   }
@@ -5362,6 +5417,115 @@ export class Executor {
   }
 
   /**
+   * Apply SET assignments (n.p = v, n = map, n += map, n:Label) to the
+   * nodes/relationships bound in one row, keeping in-row values in step.
+   */
+  private applySetAssignmentsToRow(
+    assignments: SetAssignment[],
+    row: Map<string, unknown>,
+    params: Record<string, unknown>,
+  ): void {
+    for (const assignment of assignments) {
+      // The row may hold an id string or an entity object (e.g. after CREATE)
+      const rowValue = row.get(assignment.variable);
+      const id = this.extractNodeId(rowValue);
+      if (!id) continue; // null (e.g. OPTIONAL MATCH miss) is ignored
+
+      if (assignment.labels && assignment.labels.length > 0) {
+        this.db.execute(
+          `UPDATE nodes SET label = (SELECT json_group_array(value) FROM (
+            SELECT DISTINCT value FROM (
+              SELECT value FROM json_each(nodes.label)
+              UNION ALL
+              SELECT value FROM json_each(?)
+            ) ORDER BY value
+          )) WHERE id = ?`,
+          [JSON.stringify(assignment.labels), id],
+        );
+        this.invalidatePropertyCache(id);
+        continue;
+      }
+      if (!assignment.value) continue;
+
+      const value = this.evaluateExpressionInRow(assignment.value, row, params);
+      const table = this.db.execute('SELECT 1 FROM nodes WHERE id = ?', [id])
+        .rows.length
+        ? 'nodes'
+        : 'edges';
+      const current = this.db.execute(
+        `SELECT properties FROM ${table} WHERE id = ?`,
+        [id],
+      ).rows[0];
+      if (!current) continue;
+      let props = JSON.parse(String(current.properties ?? '{}')) as Record<
+        string,
+        unknown
+      >;
+
+      if (assignment.property) {
+        if (value === null || value === undefined) {
+          delete props[assignment.property];
+        } else {
+          props[assignment.property] = value;
+        }
+      } else if (assignment.replaceProps || assignment.mergeProps) {
+        let map: unknown = value;
+        if (typeof map === 'string') {
+          try {
+            map = JSON.parse(map);
+          } catch {
+            // leave as-is
+          }
+        }
+        if (map === null || map === undefined) {
+          if (assignment.replaceProps) props = {};
+        } else if (typeof map === 'object' && !Array.isArray(map)) {
+          if (assignment.replaceProps) props = {};
+          for (const [k, v] of Object.entries(map as Record<string, unknown>)) {
+            if (k.startsWith('_nf_')) continue;
+            if (v === null || v === undefined) delete props[k];
+            else props[k] = v;
+          }
+        } else {
+          continue;
+        }
+      } else {
+        continue;
+      }
+
+      this.db.execute(`UPDATE ${table} SET properties = ? WHERE id = ?`, [
+        JSON.stringify(props),
+        id,
+      ]);
+      this.invalidatePropertyCache(id);
+
+      // Keep an in-row value in step so later clauses see the new properties
+      if (rowValue && typeof rowValue === 'object') {
+        const obj = rowValue as Record<string, unknown>;
+        for (const k of Object.keys(obj)) {
+          if (!k.startsWith('_nf_')) delete obj[k];
+        }
+        Object.assign(obj, props);
+      } else if (typeof rowValue === 'string' && rowValue !== id) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rowValue);
+        } catch {
+          parsed = null;
+        }
+        if (parsed && typeof parsed === 'object') {
+          const nf = Object.fromEntries(
+            Object.entries(parsed as Record<string, unknown>).filter(([k]) =>
+              k.startsWith('_nf_'),
+            ),
+          );
+          row.set(assignment.variable, JSON.stringify({ ...props, ...nf }));
+        }
+      }
+    }
+  }
+
+  /**
    * Execute SET clause
    */
   private executeSetClause(
@@ -5370,32 +5534,7 @@ export class Executor {
     params: Record<string, unknown>,
   ): PhaseContext {
     for (const row of context.rows) {
-      for (const assignment of clause.assignments) {
-        // The row may hold an id string or a node object (e.g. after CREATE)
-        const rowValue = row.get(assignment.variable);
-        const nodeId = this.extractNodeId(rowValue);
-        if (!nodeId) continue;
-
-        if (assignment.property && assignment.value) {
-          const value = this.evaluateExpressionInRow(
-            assignment.value,
-            row,
-            params,
-          );
-          this.db.execute(
-            `UPDATE nodes SET properties = json_set(properties, '$.${escSqlStr(
-              assignment.property,
-            )}', json(?)) WHERE id = ?`,
-            [JSON.stringify(value), nodeId],
-          );
-          // Invalidate cache after UPDATE
-          this.invalidatePropertyCache(nodeId);
-          // Keep an in-row node object in step so later clauses see the value
-          if (rowValue && typeof rowValue === 'object') {
-            (rowValue as Record<string, unknown>)[assignment.property] = value;
-          }
-        }
-      }
+      this.applySetAssignmentsToRow(clause.assignments, row, params);
     }
 
     return context;
@@ -11297,6 +11436,8 @@ export class Executor {
 
       if (mergeClause.onMatchSet) {
         for (const assignment of mergeClause.onMatchSet) {
+          // Bind the matched node so ON MATCH SET can read it (n.hits + 1)
+          this.bindMergedNode(pattern.variable, nodeId, matchedNodes);
           if (!assignment.value || !assignment.property) continue;
           const value = this.evaluateExpressionWithMatchedNodes(
             assignment.value,
@@ -12039,6 +12180,31 @@ export class Executor {
    * Execute a simple node MERGE for a single input row
    * Used when there's a MATCH before MERGE - this handles one row at a time
    */
+  /** Bind a node's current stored state into a MERGE handler's matchedNodes */
+  private bindMergedNode(
+    variable: string | undefined,
+    nodeId: string,
+    matchedNodes: Map<
+      string,
+      { id: string; label: string; properties: Record<string, unknown> }
+    >,
+  ): void {
+    if (!variable) return;
+    const row = this.db.execute(
+      'SELECT id, label, properties FROM nodes WHERE id = ?',
+      [nodeId],
+    ).rows[0];
+    if (!row) return;
+    matchedNodes.set(variable, {
+      id: row.id as string,
+      label: row.label as string,
+      properties: this.getNodeProperties(
+        row.id as string,
+        row.properties as string | object,
+      ),
+    });
+  }
+
   private executeMergeNodeForRow(
     pattern: NodePattern,
     mergeClause: MergeClause,
@@ -12129,6 +12295,8 @@ export class Executor {
 
       if (mergeClause.onMatchSet) {
         for (const assignment of mergeClause.onMatchSet) {
+          // Bind the matched node so ON MATCH SET can read it (n.hits + 1)
+          this.bindMergedNode(pattern.variable, nodeId, matchedNodes);
           if (assignment.labels && assignment.labels.length > 0) {
             const newLabelsJson = JSON.stringify(assignment.labels);
             this.db.execute(
