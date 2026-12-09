@@ -44,7 +44,9 @@ function toSqliteParam(value: unknown): unknown {
   if (value === true) return 1;
   if (value === false) return 0;
   if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map(toSqliteParam);
+  // Lists are bound as JSON text, which keeps booleans as true/false
+  // (json_each still yields 1/0 for them in comparisons)
+  if (Array.isArray(value)) return value.map(toSqliteListElement);
   if (value && typeof value === 'object') {
     const neoInt = value as {
       toNumber?: () => number;
@@ -55,6 +57,11 @@ function toSqliteParam(value: unknown): unknown {
     }
   }
   return value;
+}
+
+function toSqliteListElement(value: unknown): unknown {
+  if (typeof value === 'boolean') return value;
+  return toSqliteParam(value);
 }
 
 /**
@@ -16154,6 +16161,9 @@ FROM __bin_l, __bin_r)`,
     // Check if expression is likely a list/array type
     if (expr.type === 'literal' && Array.isArray(expr.value)) {
       return true;
+    }
+    if (expr.type === 'parameter') {
+      return Array.isArray(this.ctx.paramValues[expr.name!]);
     }
     if (expr.type === 'variable') {
       // Check if this variable is a WITH alias that references an array
