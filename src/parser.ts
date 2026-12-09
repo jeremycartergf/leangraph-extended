@@ -2134,7 +2134,7 @@ export class Parser {
       } else {
         // Property assignment: SET n.property = value
         this.expect('DOT');
-        const property = this.expectIdentifier();
+        const property = this.expectIdentifierOrKeyword();
         this.expect('EQUALS');
         const value = this.parseExpression();
         assignments.push({ variable, property, value });
@@ -2166,7 +2166,7 @@ export class Parser {
       } else {
         // Property removal: REMOVE n.prop
         this.expect('DOT');
-        const property = this.expectIdentifier();
+        const property = this.expectIdentifierOrKeyword();
         items.push({ variable, property });
       }
     } while (this.check('COMMA'));
