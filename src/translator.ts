@@ -228,7 +228,16 @@ export function assertParametersSupplied(
   query: unknown,
   paramValues: Record<string, unknown>,
 ): void {
-  const referenced = findReferencedParameterNames(query);
+  assertReferencedParametersSupplied(
+    findReferencedParameterNames(query),
+    paramValues,
+  );
+}
+
+function assertReferencedParametersSupplied(
+  referenced: Set<string>,
+  paramValues: Record<string, unknown>,
+): void {
   for (const name of referenced) {
     if (INTERNAL_PARAMETER_PREFIXES.some((prefix) => name.startsWith(prefix))) {
       continue;
@@ -245,27 +254,33 @@ export function assertParametersSupplied(
 
 export class Translator {
   private ctx: TranslationContext;
+  private readonly rawParamValues: Record<string, unknown>;
 
   constructor(paramValues: Record<string, unknown> = {}) {
-    const normalizedParams = Object.fromEntries(
-      Object.entries(paramValues).map(([key, value]) => [
-        key,
-        toSqliteParam(value),
-      ]),
-    );
-
+    this.rawParamValues = paramValues;
     this.ctx = {
       variables: new Map(),
-      paramValues: normalizedParams,
+      paramValues: {},
       aliasCounter: 0,
     };
   }
 
   translate(query: Query): TranslationResult {
+    // Normalise only what the query references: per-row execution passes every
+    // context value of the row, most of which a single clause never reads.
+    const referenced = findReferencedParameterNames(query);
+    const paramValues: Record<string, unknown> = {};
+    for (const name of referenced) {
+      if (Object.prototype.hasOwnProperty.call(this.rawParamValues, name)) {
+        paramValues[name] = toSqliteParam(this.rawParamValues[name]);
+      }
+    }
+    this.ctx.paramValues = paramValues;
+
     // Neo4j rejects a query referencing a $parameter that wasn't supplied
     // rather than silently treating it as unbound (which previously made
     // predicates like `WHERE p.id IN $typoedParamName` match permissively).
-    assertParametersSupplied(query, this.ctx.paramValues);
+    assertReferencedParametersSupplied(referenced, paramValues);
 
     const statements: SqlStatement[] = [];
     let returnColumns: string[] | undefined;
@@ -19856,7 +19871,9 @@ FROM __bin_l, __bin_r)`,
           return { sql: '1 = 0', params: [] };
         }
         const normalizedValues = paramValue.map((value) => {
-          if (typeof value === 'string') {
+          // Only a JSON object string can carry an _nf_id; plain ids would
+          // throw in JSON.parse, which is costly once per element per row.
+          if (typeof value === 'string' && value.trimStart().startsWith('{')) {
             try {
               const parsed = JSON.parse(value);
               if (
