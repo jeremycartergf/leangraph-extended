@@ -7327,7 +7327,10 @@ export class Translator {
       if (!varInfo) {
         throw new Error(`Unknown variable: ${clause.expression.variable}`);
       }
-      jsonExpr = `json_extract(${varInfo.alias}.properties, '$.${escSqlStr(
+      // A map from an earlier UNWIND (UNWIND rows AS row UNWIND row.toks AS t)
+      // lives in the json_each value column, not a properties column
+      const column = this.isUnwindAlias(varInfo.alias) ? 'value' : 'properties';
+      jsonExpr = `json_extract(${varInfo.alias}.${column}, '$.${escSqlStr(
         clause.expression.property,
       )}')`;
     } else if (
@@ -15516,22 +15519,9 @@ FROM __bin_l, __bin_r)`,
       return { sql: `(${leftSql} || ${rightSql})`, tables, params };
     }
 
-    // For property + literal list (where left is property and right is known list)
-    // Must check before scalar+list since property is not detected as list
-    if (
-      expr.operator === '+' &&
-      expr.left!.type === 'property' &&
-      rightIsList
-    ) {
-      const leftPropSql = this.wrapForArray(expr.left!, leftResult.sql);
-      const rightArraySql = this.wrapForArray(expr.right!, rightResult.sql);
-
-      return {
-        sql: `(SELECT json_group_array(json(value)) FROM (${jsonEachWithBooleans(leftPropSql)} UNION ALL ${jsonEachWithBooleans(rightArraySql)}))`,
-        tables,
-        params,
-      };
-    }
+    // property + list falls through to scalar + list below, which checks at
+    // runtime whether the property holds a list (concatenate) or a scalar
+    // (prepend)
 
     // For literal list + property (where right is property and left is known list)
     // Must check before list+scalar since property is not detected as list
@@ -15555,7 +15545,11 @@ FROM __bin_l, __bin_r)`,
       // Use json_quote() to properly convert any scalar (including strings) to JSON
       // Use jsonEachWithBooleans to preserve boolean types in the list
       // In Cypher, null + list returns null (not [null, list...])
-      const leftScalarSql = leftResult.sql;
+      // A property is read by value (its JSON text form would keep quotes)
+      const leftScalarSql =
+        expr.left!.type === 'property'
+          ? this.wrapForArray(expr.left!, leftResult.sql)
+          : leftResult.sql;
       const rightArraySql = this.wrapForArray(expr.right!, rightResult.sql);
 
       // The left side may still be a list at runtime (an UNWIND or
