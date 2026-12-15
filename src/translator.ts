@@ -2259,10 +2259,11 @@ export class Translator {
             const sourcePattern = (this.ctx as any)[
               `pattern_${relPattern.sourceAlias}`
             ];
-            if (sourcePattern?.label) {
+            if (sourcePattern?.label || sourcePattern?.labelOr) {
               const labelMatch = this.generateLabelMatchCondition(
                 relPattern.sourceAlias,
                 sourcePattern.label,
+                sourcePattern.labelOr,
               );
               onConditions.push(labelMatch.sql);
               onParams.push(...labelMatch.params);
@@ -2320,10 +2321,11 @@ export class Translator {
             const sourcePattern = (this.ctx as any)[
               `pattern_${relPattern.sourceAlias}`
             ];
-            if (sourcePattern?.label) {
+            if (sourcePattern?.label || sourcePattern?.labelOr) {
               const labelMatch = this.generateLabelMatchCondition(
                 relPattern.sourceAlias,
                 sourcePattern.label,
+                sourcePattern.labelOr,
               );
               sourceOnConditions.push(labelMatch.sql);
               sourceOnParams.push(...labelMatch.params);
@@ -2385,10 +2387,11 @@ export class Translator {
               const sourcePattern = (this.ctx as any)[
                 `pattern_${relPattern.sourceAlias}`
               ];
-              if (sourcePattern?.label) {
+              if (sourcePattern?.label || sourcePattern?.labelOr) {
                 const labelMatch = this.generateLabelMatchCondition(
                   relPattern.sourceAlias,
                   sourcePattern.label,
+                  sourcePattern.labelOr,
                 );
                 onConditions.push(labelMatch.sql);
                 onParams.push(...labelMatch.params);
@@ -2412,10 +2415,11 @@ export class Translator {
               const sourcePattern = (this.ctx as any)[
                 `pattern_${relPattern.sourceAlias}`
               ];
-              if (sourcePattern?.label) {
+              if (sourcePattern?.label || sourcePattern?.labelOr) {
                 const labelMatch = this.generateLabelMatchCondition(
                   relPattern.sourceAlias,
                   sourcePattern.label,
+                  sourcePattern.labelOr,
                 );
                 onConditions.push(labelMatch.sql);
                 onParams.push(...labelMatch.params);
@@ -2467,10 +2471,11 @@ export class Translator {
                 const sourcePattern = (this.ctx as any)[
                   `pattern_${relPattern.sourceAlias}`
                 ];
-                if (sourcePattern?.label) {
+                if (sourcePattern?.label || sourcePattern?.labelOr) {
                   const labelMatch = this.generateLabelMatchCondition(
                     relPattern.sourceAlias,
                     sourcePattern.label,
+                    sourcePattern.labelOr,
                   );
                   sourceOnConditions.push(labelMatch.sql);
                   joinParams.push(...labelMatch.params);
@@ -2958,10 +2963,11 @@ export class Translator {
             `pattern_${relPattern.sourceAlias}`
           ];
           const sourceOnParams: unknown[] = [];
-          if (sourcePattern?.label) {
+          if (sourcePattern?.label || sourcePattern?.labelOr) {
             const labelMatch = this.generateLabelMatchCondition(
               relPattern.sourceAlias,
               sourcePattern.label,
+              sourcePattern.labelOr,
             );
             sourceOnConditions.push(labelMatch.sql);
             sourceOnParams.push(...labelMatch.params);
@@ -3010,10 +3016,11 @@ export class Translator {
             `pattern_${relPattern.sourceAlias}`
           ];
           const sourceOnParams: unknown[] = [];
-          if (sourcePattern?.label) {
+          if (sourcePattern?.label || sourcePattern?.labelOr) {
             const labelMatch = this.generateLabelMatchCondition(
               relPattern.sourceAlias,
               sourcePattern.label,
+              sourcePattern.labelOr,
             );
             sourceOnConditions.push(labelMatch.sql);
             sourceOnParams.push(...labelMatch.params);
@@ -3069,12 +3076,13 @@ export class Translator {
           ];
           if (
             isOptional &&
-            targetPattern?.label &&
+            (targetPattern?.label || targetPattern?.labelOr) &&
             !(relPattern as any).targetFiltersAppliedOnEdge
           ) {
             const labelMatch = this.generateLabelMatchCondition(
               relPattern.targetAlias,
               targetPattern.label,
+              targetPattern.labelOr,
             );
             targetOnConditions.push(labelMatch.sql);
             targetOnParams.push(...labelMatch.params);
@@ -3184,7 +3192,7 @@ export class Translator {
           const sourceIsOptional =
             (this.ctx as any)[`optional_${relPattern.sourceAlias}`] === true;
 
-          if (sourcePattern?.label) {
+          if ((sourcePattern?.label || sourcePattern?.labelOr)) {
             if (sourceIsOptional) {
               // For optional source nodes, this shouldn't happen often
               // as optional patterns usually reference required nodes
@@ -3192,6 +3200,7 @@ export class Translator {
               const labelMatch = this.generateLabelMatchCondition(
                 relPattern.sourceAlias,
                 sourcePattern.label,
+                sourcePattern.labelOr,
               );
               whereParts.push(labelMatch.sql);
               whereParams.push(...labelMatch.params);
@@ -3229,10 +3238,11 @@ export class Translator {
             `pattern_${relPattern.targetAlias}`
           ];
           if (!isOptional) {
-            if (targetPattern?.label) {
+            if (targetPattern?.label || targetPattern?.labelOr) {
               const labelMatch = this.generateLabelMatchCondition(
                 relPattern.targetAlias,
                 targetPattern.label,
+                targetPattern.labelOr,
               );
               whereParts.push(labelMatch.sql);
               whereParams.push(...labelMatch.params);
@@ -5009,10 +5019,11 @@ export class Translator {
     const isUndirected = varLengthPattern.edge.direction === 'none';
     const isLeftDirected = varLengthPattern.edge.direction === 'left';
 
-    if (sourcePattern?.label) {
+    if (sourcePattern?.label || sourcePattern?.labelOr) {
       const labelMatch = this.generateLabelMatchCondition(
         'src_n',
         sourcePattern.label,
+        sourcePattern.labelOr,
       );
       sourceFilterParts.push(labelMatch.sql);
       sourceFilterParams.push(...labelMatch.params);
@@ -5471,10 +5482,11 @@ export class Translator {
           const sourcePattern = (this.ctx as any)[
             `pattern_${pattern.sourceAlias}`
           ];
-          if (sourcePattern?.label) {
+          if (sourcePattern?.label || sourcePattern?.labelOr) {
             const labelMatch = this.generateLabelMatchCondition(
               pattern.sourceAlias,
               sourcePattern.label,
+              sourcePattern.labelOr,
             );
             whereParts.push(labelMatch.sql);
             deferredWhereParams.push(...labelMatch.params);
@@ -5721,10 +5733,11 @@ export class Translator {
         const targetPattern = (this.ctx as any)[
           `pattern_${pattern.targetAlias}`
         ];
-        if (isOptional && targetPattern?.label) {
+        if (isOptional && (targetPattern?.label || targetPattern?.labelOr)) {
           const labelMatch = this.generateLabelMatchCondition(
             pattern.targetAlias,
             targetPattern.label,
+            targetPattern.labelOr,
           );
           targetOnConditions.push(labelMatch.sql);
           joinParams.push(...labelMatch.params);
@@ -5741,12 +5754,13 @@ export class Translator {
         // For non-optional patterns, add target label filter to WHERE
         if (
           !isOptional &&
-          targetPattern?.label &&
+          (targetPattern?.label || targetPattern?.labelOr) &&
           !filteredNodeAliases.has(pattern.targetAlias)
         ) {
           const labelMatch = this.generateLabelMatchCondition(
             pattern.targetAlias,
             targetPattern.label,
+            targetPattern.labelOr,
           );
           whereParts.push(labelMatch.sql);
           deferredWhereParams.push(...labelMatch.params);
@@ -5770,12 +5784,13 @@ export class Translator {
         `pattern_${varLengthSourceAlias}`
       ];
       if (
-        sourcePattern?.label &&
+        (sourcePattern?.label || sourcePattern?.labelOr) &&
         !filteredNodeAliases.has(varLengthSourceAlias)
       ) {
         const labelMatch = this.generateLabelMatchCondition(
           varLengthSourceAlias,
           sourcePattern.label,
+          sourcePattern.labelOr,
         );
         whereParts.push(labelMatch.sql);
         deferredWhereParams.push(...labelMatch.params);
@@ -5855,12 +5870,13 @@ export class Translator {
               `pattern_${varLengthTargetAlias}`
             ];
             if (
-              targetPattern?.label &&
+              (targetPattern?.label || targetPattern?.labelOr) &&
               !filteredNodeAliases.has(varLengthTargetAlias)
             ) {
               const labelMatch = this.generateLabelMatchCondition(
                 varLengthTargetAlias,
                 targetPattern.label,
+                targetPattern.labelOr,
               );
               whereParts.push(labelMatch.sql);
               deferredWhereParams.push(...labelMatch.params);
@@ -5954,12 +5970,13 @@ export class Translator {
             `pattern_${varLengthTargetAlias}`
           ];
           if (
-            targetPattern?.label &&
+            (targetPattern?.label || targetPattern?.labelOr) &&
             !filteredNodeAliases.has(varLengthTargetAlias)
           ) {
             const labelMatch = this.generateLabelMatchCondition(
               varLengthTargetAlias,
               targetPattern.label,
+              targetPattern.labelOr,
             );
             targetOnConditions.push(labelMatch.sql);
             joinParams.push(...labelMatch.params);
@@ -6025,12 +6042,13 @@ export class Translator {
           `pattern_${varLengthTargetAlias}`
         ];
         if (
-          targetPattern?.label &&
+          (targetPattern?.label || targetPattern?.labelOr) &&
           !filteredNodeAliases.has(varLengthTargetAlias)
         ) {
           const labelMatch = this.generateLabelMatchCondition(
             varLengthTargetAlias,
             targetPattern.label,
+            targetPattern.labelOr,
           );
           whereParts.push(labelMatch.sql);
           deferredWhereParams.push(...labelMatch.params);
@@ -6301,12 +6319,13 @@ export class Translator {
               `${pathCteName2}.end_id = ${pattern.targetAlias}.id`,
             ];
             if (
-              targetPattern2?.label &&
+              (targetPattern2?.label || targetPattern2?.labelOr) &&
               !filteredNodeAliases.has(pattern.targetAlias)
             ) {
               const labelMatch = this.generateLabelMatchCondition(
                 pattern.targetAlias,
                 targetPattern2.label,
+                targetPattern2.labelOr,
               );
               targetOnConditions.push(labelMatch.sql);
               joinParams.push(...labelMatch.params);
@@ -6361,12 +6380,13 @@ export class Translator {
           }
 
           if (
-            targetPattern2?.label &&
+            (targetPattern2?.label || targetPattern2?.labelOr) &&
             !filteredNodeAliases.has(pattern.targetAlias)
           ) {
             const labelMatch = this.generateLabelMatchCondition(
               pattern.targetAlias,
               targetPattern2.label,
+              targetPattern2.labelOr,
             );
             whereParts.push(labelMatch.sql);
             deferredWhereParams.push(...labelMatch.params);
@@ -6441,10 +6461,11 @@ export class Translator {
             const srcOnConditions = [
               `${pattern.sourceAlias}.id = ${pattern.edgeAlias}.${edgeJoinColumn}`,
             ];
-            if (srcPattern?.label) {
+            if (srcPattern?.label || srcPattern?.labelOr) {
               const labelMatch = this.generateLabelMatchCondition(
                 pattern.sourceAlias,
                 srcPattern.label,
+                srcPattern.labelOr,
               );
               srcOnConditions.push(labelMatch.sql);
               joinParams.push(...labelMatch.params);
@@ -6701,10 +6722,11 @@ export class Translator {
             const afterTargetPattern = (this.ctx as any)[
               `pattern_${pattern.targetAlias}`
             ];
-            if (isOptional && afterTargetPattern?.label) {
+            if (isOptional && (afterTargetPattern?.label || afterTargetPattern?.labelOr)) {
               const labelMatch = this.generateLabelMatchCondition(
                 pattern.targetAlias,
                 afterTargetPattern.label,
+                afterTargetPattern.labelOr,
               );
               targetOnConditions.push(labelMatch.sql);
               joinParams.push(...labelMatch.params);
@@ -6747,12 +6769,13 @@ export class Translator {
           ];
           if (
             !isOptional &&
-            afterTargetPattern?.label &&
+            (afterTargetPattern?.label || afterTargetPattern?.labelOr) &&
             !filteredNodeAliases.has(pattern.targetAlias)
           ) {
             const labelMatch = this.generateLabelMatchCondition(
               pattern.targetAlias,
               afterTargetPattern.label,
+              afterTargetPattern.labelOr,
             );
             whereParts.push(labelMatch.sql);
             deferredWhereParams.push(...labelMatch.params);
@@ -6815,6 +6838,7 @@ export class Translator {
           const labelMatch = this.generateLabelMatchCondition(
             info.alias,
             pattern.label,
+            pattern.labelOr,
           );
           onConditions.push(labelMatch.sql);
           onParams.push(...labelMatch.params);
@@ -6861,6 +6885,7 @@ export class Translator {
           const labelMatch = this.generateLabelMatchCondition(
             info.alias,
             pattern.label,
+            pattern.labelOr,
           );
           whereParts.push(labelMatch.sql);
           deferredWhereParams.push(...labelMatch.params);
