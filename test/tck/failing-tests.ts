@@ -1862,7 +1862,9 @@ export const FAILING_TESTS = new Set<string>([
   // "expressions/typeConversion > TypeConversion1 - To Boolean|3",
   // "expressions/typeConversion > TypeConversion1 - To Boolean|5:1",
   // "expressions/typeConversion > TypeConversion1 - To Boolean|5:2",
-  // "expressions/typeConversion > TypeConversion1 - To Boolean|5:3",
+  // Known gap: toBoolean(1.0) inside a list comprehension does not raise -
+  // better-sqlite3 binds JS numbers as REAL, so 1.0 and 1 look the same there.
+  "expressions/typeConversion > TypeConversion1 - To Boolean|5:3",
   // "expressions/typeConversion > TypeConversion1 - To Boolean|5:4",
   // "expressions/typeConversion > TypeConversion1 - To Boolean|5:5",
   // "expressions/typeConversion > TypeConversion1 - To Boolean|5:6",

@@ -9620,6 +9620,11 @@ export class Translator {
             const argResult = this.translateFunctionArg(arg);
             tables.push(...argResult.tables);
             params.push(...argResult.params);
+            argResult.sql = this.assertScalarConversionArg(
+              arg,
+              argResult.sql,
+              'toString',
+            );
             // Use a subquery to evaluate the argument once, then check for NULL
             // toString(null) should return SQL NULL, not the string 'null'
             // For non-null values, use json_quote(CAST()) to produce a proper JSON string
@@ -9645,6 +9650,11 @@ export class Translator {
             const argResult = this.translateFunctionArg(expr.args[0]);
             tables.push(...argResult.tables);
             params.push(...argResult.params);
+            argResult.sql = this.assertScalarConversionArg(
+              expr.args[0],
+              argResult.sql,
+              'toInteger',
+            );
             // Use SQLite's NULLIF + CAST pattern to return NULL for invalid conversions
             // SQLite returns 0 for invalid string casts, so we use a subquery to handle this
             // For simple cases, CAST works; for complex cases we use IIF (SQLite 3.32+)
@@ -9695,6 +9705,11 @@ export class Translator {
             const argResult = this.translateFunctionArg(expr.args[0]);
             tables.push(...argResult.tables);
             params.push(...argResult.params);
+            argResult.sql = this.assertScalarConversionArg(
+              expr.args[0],
+              argResult.sql,
+              'toFloat',
+            );
             // Use subquery to evaluate argument once
             return {
               sql: `(SELECT CASE WHEN v IS NULL THEN NULL WHEN typeof(v) IN ('integer', 'real') THEN CAST(v AS REAL) WHEN typeof(v) = 'text' AND v GLOB '[+-][0-9.]*' THEN CAST(v AS REAL) WHEN typeof(v) = 'text' AND v GLOB '[0-9.]*' THEN CAST(v AS REAL) ELSE NULL END FROM (SELECT ${argResult.sql} AS v))`,
@@ -9711,6 +9726,11 @@ export class Translator {
             const argResult = this.translateFunctionArg(expr.args[0]);
             tables.push(...argResult.tables);
             params.push(...argResult.params);
+            argResult.sql = this.assertScalarConversionArg(
+              expr.args[0],
+              argResult.sql,
+              'toBoolean',
+            );
             // Convert 'true'/'false' strings (case insensitive) to 1/0
             // Return NULL for invalid values
             // Use subquery to evaluate argument once
@@ -15245,6 +15265,46 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
   /**
    * Get the Cypher type string for an expression (for type-aware comparison in CASE)
    */
+  /**
+   * toInteger/toFloat/toString raise a TypeError on lists, maps, nodes,
+   * relationships and paths. When the argument's type is only known at
+   * runtime (UNWIND or comprehension values, list elements, ...) wrap it so
+   * a list/map value raises. Stored properties and scalar literals are left
+   * alone (a string property may legitimately look like JSON).
+   */
+  private assertScalarConversionArg(
+    arg: Expression,
+    sql: string,
+    fn: string,
+  ): string {
+    let resolved = arg;
+    for (let i = 0; i < 10 && resolved.type === 'variable'; i++) {
+      const aliased = this.lookupWithAliasExpression(resolved.variable!, 0);
+      if (!aliased || aliased === resolved) break;
+      resolved = aliased;
+    }
+    if (resolved.type === 'property') return sql;
+    const type = this.getCypherTypeForExpression(resolved);
+    if (['string', 'integer', 'float', 'number', 'boolean', 'null'].includes(type)) {
+      return sql;
+    }
+    // A comprehension variable's json_each alias also tells booleans and
+    // floats apart (its value column turns true into 1)
+    let typeSql = 'NULL';
+    if (arg.type === 'variable') {
+      const varInfo = this.ctx.variables.get(arg.variable!);
+      const entry = varInfo
+        ? (
+            (this.ctx as any).unwindClauses as
+              | Array<{ alias: string; jsonExpr: string }>
+              | undefined
+          )?.find((u) => u.alias === varInfo.alias && u.jsonExpr === 'NULL')
+        : undefined;
+      if (entry) typeSql = `${entry.alias}.type`;
+    }
+    return `cypher_assert_scalar(${sql}, '${fn}', ${typeSql})`;
+  }
+
   private getCypherTypeForExpression(expr: Expression): string {
     switch (expr.type) {
       case 'literal': {
@@ -15469,17 +15529,24 @@ FROM __bin_l, __bin_r)`,
       const leftScalarSql = leftResult.sql;
       const rightArraySql = this.wrapForArray(expr.right!, rightResult.sql);
 
-      // Params order: leftScalarSql (IS NULL) -> leftScalarSql (json_quote) -> rightArraySql
+      // The left side may still be a list at runtime (an UNWIND or
+      // comprehension variable): concatenate then, otherwise prepend
       return {
-        sql: `(CASE WHEN ${leftScalarSql} IS NULL THEN NULL ELSE (SELECT json_group_array(json(value)) FROM (SELECT json_quote(${leftScalarSql}) as value UNION ALL ${jsonEachWithBooleans(
-          rightArraySql,
-        )})) END)`,
+        sql: `(WITH __bin_l AS (SELECT ${leftScalarSql} AS l), __bin_r AS (SELECT ${rightArraySql} AS r)
+SELECT CASE
+  WHEN __bin_l.l IS NULL THEN NULL
+  WHEN typeof(__bin_l.l) = 'text' AND json_valid(__bin_l.l) AND json_type(__bin_l.l) = 'array' THEN
+    (SELECT json_group_array(json(value)) FROM (${jsonEachWithBooleans(
+      '__bin_l.l',
+    )} UNION ALL ${jsonEachWithBooleans('__bin_r.r')}))
+  ELSE
+    (SELECT json_group_array(json(value)) FROM (SELECT json_quote(__bin_l.l) as value UNION ALL ${jsonEachWithBooleans(
+      '__bin_r.r',
+    )}))
+END
+FROM __bin_l, __bin_r)`,
         tables,
-        params: [
-          ...leftResult.params,
-          ...leftResult.params,
-          ...rightResult.params,
-        ],
+        params: [...leftResult.params, ...rightResult.params],
       };
     }
 
@@ -15496,9 +15563,10 @@ FROM __bin_l, __bin_r)`,
       // If both are arrays, concatenate them. Otherwise fall through to arithmetic.
       return {
         sql: `(CASE 
-          WHEN json_type(${leftPropSql}) = 'array' AND json_type(${rightPropSql}) = 'array' THEN
+          WHEN json_valid(${leftPropSql}) AND json_type(${leftPropSql}) = 'array'
+            AND json_valid(${rightPropSql}) AND json_type(${rightPropSql}) = 'array' THEN
             (SELECT json_group_array(json(value)) FROM (${jsonEachWithBooleans(leftPropSql)} UNION ALL ${jsonEachWithBooleans(rightPropSql)}))
-          ELSE (COALESCE(${leftPropSql}, 0) + COALESCE(${rightPropSql}, 0))
+          ELSE cypher_plus(${leftPropSql}, ${rightPropSql})
         END)`,
         tables,
         params,
@@ -15658,6 +15726,22 @@ FROM __bin_l, __bin_r)`,
         // CAST(left AS INTEGER) / CAST(right AS INTEGER) ensures SQLite does integer division
         return {
           sql: `(CAST(${leftSql} AS INTEGER) / CAST(${rightSql} AS INTEGER))`,
+          tables,
+          params,
+        };
+      }
+    }
+
+    // `+` where neither side is known to be numeric (e.g. two UNWIND or
+    // comprehension variables): decide at runtime between numeric addition
+    // and string concatenation
+    if (expr.operator === '+') {
+      const numericTypes = ['integer', 'float', 'number'];
+      const leftType = this.getCypherTypeForExpression(expr.left!);
+      const rightType = this.getCypherTypeForExpression(expr.right!);
+      if (!numericTypes.includes(leftType) && !numericTypes.includes(rightType)) {
+        return {
+          sql: `cypher_plus(${leftSql}, ${rightSql})`,
           tables,
           params,
         };
@@ -17002,7 +17086,9 @@ FROM __bin_l, __bin_r)`,
     if (listExpr.type === 'property' && !outerScopes) {
       // For property access, use json_extract
       const varInfo = this.ctx.variables.get(listExpr.variable!);
-      if (varInfo) {
+      // UNWIND/comprehension values have no properties column; the general
+      // translation already reads them correctly
+      if (varInfo && !this.isUnwindAlias(varInfo.alias)) {
         sourceExpr = `json_extract(${varInfo.alias}.properties, '$.${escSqlStr(
           listExpr.property,
         )}')`;
@@ -17051,6 +17137,11 @@ FROM __bin_l, __bin_r)`,
     }
 
     // Build the final SQL using json_group_array
+    // An aggregate whose argument only references outer columns is an outer
+    // aggregate in SQLite ("misuse of aggregate"), so tie it to this alias
+    if (!selectExpr.includes(`${tableAlias}.`)) {
+      selectExpr = `iif(${tableAlias}.key IS NULL, NULL, ${selectExpr})`;
+    }
     const sql = `(SELECT json_group_array(${selectExpr}) FROM json_each(${sourceExpr}) AS ${tableAlias}${whereClause})`;
 
     // Params must match SQL order: selectExpr params, then source params, then filter params
@@ -18070,6 +18161,57 @@ FROM __bin_l, __bin_r)`,
    * references to the comprehension variable with the json_each value column.
    * Supports scope chains for nested quantifiers.
    */
+  /**
+   * Translate an expression with list comprehension variables in scope. Each
+   * comprehension variable is registered like an UNWIND variable over its
+   * json_each alias (read as <alias>.value), so the general translator resolves
+   * it in function arguments, string concatenation, etc. Tables are dropped:
+   * the json_each aliases belong to the comprehension's own subquery.
+   */
+  private translateWithComprehensionScopes(
+    expr: Expression,
+    scopes: Array<{ variable: string; tableAlias: string }>,
+  ): { sql: string; params: unknown[] } {
+    const ctx = this.ctx as any;
+    if (!ctx.unwindClauses) ctx.unwindClauses = [];
+    const saved: Array<{ variable: string; info: unknown; had: boolean }> = [];
+    const pushed: unknown[] = [];
+    for (const scope of scopes) {
+      saved.push({
+        variable: scope.variable,
+        info: this.ctx.variables.get(scope.variable),
+        had: this.ctx.variables.has(scope.variable),
+      });
+      this.ctx.variables.set(scope.variable, {
+        type: 'node',
+        alias: scope.tableAlias,
+      });
+      ctx[`unwind_${scope.tableAlias}`] = true;
+      const entry = {
+        alias: scope.tableAlias,
+        variable: scope.variable,
+        jsonExpr: 'NULL',
+        params: [],
+      };
+      // Innermost scope first so it shadows outer ones in .find()
+      ctx.unwindClauses.unshift(entry);
+      pushed.push(entry);
+    }
+    try {
+      const result = this.translateExpression(expr);
+      return { sql: result.sql, params: result.params };
+    } finally {
+      ctx.unwindClauses = ctx.unwindClauses.filter(
+        (e: unknown) => !pushed.includes(e),
+      );
+      for (const s of saved.reverse()) {
+        if (s.had) this.ctx.variables.set(s.variable, s.info as any);
+        else this.ctx.variables.delete(s.variable);
+      }
+      for (const scope of scopes) delete ctx[`unwind_${scope.tableAlias}`];
+    }
+  }
+
   private translateListComprehensionExpr(
     expr: Expression,
     compVar: string,
@@ -18123,6 +18265,10 @@ FROM __bin_l, __bin_r)`,
       }
 
       case 'binary': {
+        // `+` needs the general translator (string/list concatenation)
+        if (expr.operator === '+') {
+          return this.translateWithComprehensionScopes(expr, allScopes);
+        }
         const left = this.translateListComprehensionExpr(
           expr.left!,
           compVar,
@@ -18200,9 +18346,10 @@ FROM __bin_l, __bin_r)`,
           // SIZE works on both lists (json arrays) and strings
           // Use json_array_length for arrays, LENGTH for strings
           // Must check json_valid first to avoid "malformed JSON" error on plain strings
+          // Evaluate the argument once so its parameters bind once
           const arg = funcArgs[0];
           return {
-            sql: `CASE WHEN json_valid(${arg}) AND json_type(${arg}) = 'array' THEN json_array_length(${arg}) ELSE LENGTH(${arg}) END`,
+            sql: `(SELECT CASE WHEN json_valid(v) AND json_type(v) = 'array' THEN json_array_length(v) ELSE LENGTH(v) END FROM (SELECT ${arg} AS v))`,
             params,
           };
         }
@@ -18237,15 +18384,14 @@ FROM __bin_l, __bin_r)`,
           };
         }
 
-        // Fall back to regular translation for unknown functions
-        const result = this.translateExpression(expr);
-        return { sql: result.sql, params: result.params };
+        // Other functions: general translation with the comprehension
+        // variables in scope (args are re-translated there)
+        return this.translateWithComprehensionScopes(expr, allScopes);
       }
 
       default: {
-        // Fall back to regular translation
-        const result2 = this.translateExpression(expr);
-        return { sql: result2.sql, params: result2.params };
+        // General translation with the comprehension variables in scope
+        return this.translateWithComprehensionScopes(expr, allScopes);
       }
     }
   }

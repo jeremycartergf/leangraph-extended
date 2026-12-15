@@ -442,6 +442,42 @@ function registerCypherFunctions(db: import("better-sqlite3").Database): void {
     durationBetween(a, b),
   );
 
+  // Raise Neo4j's TypeError for type conversions of lists/maps/entities
+  db.function("cypher_assert_scalar", { deterministic: true, varargs: true }, (v: unknown, fn: unknown, type: unknown) => {
+    const invalid = () => {
+      throw new Error(`TypeError: InvalidArgumentValue - invalid argument to ${String(fn)}()`);
+    };
+    // json_each type of a comprehension element, when known
+    if (type === "array" || type === "object") invalid();
+    if (fn === "toFloat" && (type === "true" || type === "false")) invalid();
+    if (typeof v === "string" && (v.startsWith("[") || v.startsWith("{"))) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(v);
+      } catch {
+        return v;
+      }
+      if (parsed !== null && typeof parsed === "object") {
+        throw new Error(`TypeError: InvalidArgumentValue - ${String(fn)}() cannot convert a list, map, node, relationship or path`);
+      }
+    }
+    return v;
+  });
+
+  // `+` on operands of unknown type: numbers add, otherwise concatenate
+  // (Cypher 'a' + 1 = 'a1'); null propagates
+  db.function("cypher_plus", { deterministic: true }, (a: unknown, b: unknown) => {
+    if (a === null || a === undefined || b === null || b === undefined) return null;
+    const isNum = (v: unknown) => typeof v === "number" || typeof v === "bigint";
+    if (isNum(a) && isNum(b)) {
+      return typeof a === "bigint" || typeof b === "bigint"
+        ? BigInt(a as number) + BigInt(b as number)
+        : (a as number) + (b as number);
+    }
+    if (a instanceof Uint8Array || b instanceof Uint8Array) return null;
+    return String(a) + String(b);
+  });
+
   // round(value, precision[, mode]) - see round.ts
   db.function(
     "cypher_round",
