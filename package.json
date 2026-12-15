@@ -20,7 +20,7 @@
   ],
   "scripts": {
     "prepare": "husky",
-    "build": "tsc",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
     "prepack": "npm run build",
     "test": "vitest run",
     "test:watch": "vitest",
