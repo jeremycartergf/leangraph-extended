@@ -14707,6 +14707,14 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
       }
 
       case 'in': {
+        // A stored property read as JSON text (x.properties -> '$.p', the
+        // RETURN form) keeps its quotes; compare its plain value instead
+        const inValueOf = (e: Expression) => {
+          const r = this.translateValueExpression(e);
+          const m = r.sql.match(/^(\w+)\.properties -> '(\$\.[^']*)'$/);
+          if (m) r.sql = `${m[1]}.properties ->> '${m[2]}'`;
+          return r;
+        };
         // value IN list - check if value is in the list
         const listExpr = expr.list!;
 
@@ -14862,7 +14870,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
             }
 
             // For other LHS expressions
-            const leftResult = this.translateValueExpression(leftExpr);
+            const leftResult = inValueOf(leftExpr);
             tables.push(...leftResult.tables);
             // IMPORTANT: params order must match SQL placeholder order
             // SQL: json_each(?) ... ${leftResult.sql}
@@ -14906,7 +14914,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
 
           // Simple scalar values - use json_each with cypher_bool_eq for type-safe comparison
           // This handles cases where LHS is json('true') (string) and RHS values are integers (1, 0)
-          const leftResult = this.translateValueExpression(leftExpr);
+          const leftResult = inValueOf(leftExpr);
           tables.push(...leftResult.tables);
           const rhsJson = JSON.stringify(values);
           // Wrap left side in extra parentheses to ensure correct precedence (e.g., NOT has lower precedence than IN in SQL)
@@ -14935,9 +14943,10 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
           // IMPORTANT: params order must match SQL placeholder order
           // SQL: json_each(?) ... cypher_bool_eq(${leftSql}, value)
           // So rhsJson comes first (for json_each), then leftResult.params (for ${leftSql})
-          params.push(rhsJson, ...leftResult.params);
+          // null IN [...] is null
+          params.push(...leftResult.params, rhsJson, ...leftResult.params);
           return {
-            sql: `cypher_to_json_bool(EXISTS(SELECT 1 FROM json_each(?) WHERE cypher_bool_eq(${leftSql}, value)))`,
+            sql: `CASE WHEN ${leftSql} IS NULL THEN NULL ELSE cypher_to_json_bool(EXISTS(SELECT 1 FROM json_each(?) WHERE cypher_bool_eq(${leftSql}, value))) END`,
             tables,
             params,
           };
@@ -14969,7 +14978,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
                 };
               }
 
-              const leftResult = this.translateValueExpression(leftExpr);
+              const leftResult = inValueOf(leftExpr);
               tables.push(...leftResult.tables);
               params.push(...leftResult.params);
               params.push(rhsJson);
@@ -14981,7 +14990,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
             }
 
             // Simple scalar LHS and values
-            const leftResult = this.translateValueExpression(leftExpr);
+            const leftResult = inValueOf(leftExpr);
             tables.push(...leftResult.tables);
             params.push(...leftResult.params);
             const placeholders = paramValue.map(() => '?').join(', ');
@@ -15022,7 +15031,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
         // For complex LHS types (non-literal arrays/objects) without null, use json() comparison
         // Note: In the SQL, listResult comes before leftResult, so params order: listResult, leftResult
         if (leftIsComplex && !leftHasNull) {
-          const leftResult = this.translateValueExpression(leftExpr);
+          const leftResult = inValueOf(leftExpr);
           tables.push(...leftResult.tables);
           params.push(...listResult.params);
           params.push(...leftResult.params);
@@ -15035,7 +15044,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
 
         // For scalar LHS or LHS with null, use simple IN clause which handles int/float equality correctly
         // Note: In the SQL, leftResult comes before listResult, so params order: leftResult, listResult
-        const leftResult = this.translateValueExpression(leftExpr);
+        const leftResult = inValueOf(leftExpr);
         tables.push(...leftResult.tables);
         params.push(...leftResult.params);
         params.push(...listResult.params);
@@ -15062,18 +15071,42 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
         const rightResult = this.translateValueExpression(rightExpr);
         const tables = [...leftResult.tables, ...rightResult.tables];
 
+        // A stored property read as JSON text (x.properties -> '$.p', the
+        // RETURN form) keeps its quotes: read the plain value instead and take
+        // the type from the JSON itself, so '"abc"' and '123' strings work
+        const propertyRead = /^(\w+)\.properties -> '(\$\.[^']*)'$/;
+        const stringChecks = new Map<string, string>();
+        for (const r of [leftResult, rightResult]) {
+          const m = r.sql.match(propertyRead);
+          if (m) {
+            r.sql = `${m[1]}.properties ->> '${m[2]}'`;
+            stringChecks.set(
+              r.sql,
+              `(json_type(${m[1]}.properties, '${m[2]}') = 'text')`,
+            );
+          }
+        }
+
+        // String literals/parameters are strings even when they look like JSON
+        // ('1'); the check still uses the SQL twice to keep parameter order
+        const staticString = (e: Expression) =>
+          this.getCypherTypeForExpression(e) === 'string';
+        const leftStatic = staticString(leftExpr);
+        const rightStatic = staticString(rightExpr);
+
         // Helper to build "is true string" check
-        const isString = (sql: string) =>
-          `(typeof(${sql}) = 'text' AND json_valid(${sql}) = 0)`;
+        const isString = (sql: string, side: 'l' | 'r') =>
+          stringChecks.get(sql) ??
+          ((side === 'l' ? leftStatic : rightStatic)
+            ? `(typeof(${sql}) = 'text' AND COALESCE(${sql}, '') IS NOT NULL)`
+            : `(typeof(${sql}) = 'text' AND json_valid(${sql}) = 0)`);
 
         const stringOp = expr.stringOperator;
 
         if (stringOp === 'CONTAINS') {
           // INSTR returns position (1-based) if found, 0 if not found
           return {
-            sql: `CASE WHEN ${isString(leftResult.sql)} AND ${isString(
-              rightResult.sql,
-            )} THEN cypher_to_json_bool(INSTR(${leftResult.sql}, ${
+            sql: `CASE WHEN ${isString(leftResult.sql, 'l')} AND ${isString(rightResult.sql, 'r')} THEN cypher_to_json_bool(INSTR(${leftResult.sql}, ${
               rightResult.sql
             }) > 0) ELSE NULL END`,
             tables,
@@ -15090,9 +15123,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
         } else if (stringOp === 'STARTS WITH') {
           // Use SUBSTR for case-sensitive prefix match
           return {
-            sql: `CASE WHEN ${isString(leftResult.sql)} AND ${isString(
-              rightResult.sql,
-            )} THEN cypher_to_json_bool(SUBSTR(${leftResult.sql}, 1, LENGTH(${
+            sql: `CASE WHEN ${isString(leftResult.sql, 'l')} AND ${isString(rightResult.sql, 'r')} THEN cypher_to_json_bool(SUBSTR(${leftResult.sql}, 1, LENGTH(${
               rightResult.sql
             })) = ${rightResult.sql}) ELSE NULL END`,
             tables,
@@ -15111,9 +15142,7 @@ SELECT COALESCE(json_group_array(CAST(n AS INTEGER)), json_array()) FROM r)`,
           // ENDS WITH
           // Use CASE to handle: 1) type check 2) empty suffix edge case, 3) case-sensitive suffix match
           return {
-            sql: `CASE WHEN NOT (${isString(leftResult.sql)} AND ${isString(
-              rightResult.sql,
-            )}) THEN NULL WHEN LENGTH(${
+            sql: `CASE WHEN NOT (${isString(leftResult.sql, 'l')} AND ${isString(rightResult.sql, 'r')}) THEN NULL WHEN LENGTH(${
               rightResult.sql
             }) = 0 THEN json('true') ELSE cypher_to_json_bool(SUBSTR(${
               leftResult.sql
