@@ -12,18 +12,12 @@ LeanGraph is a SQLite-based graph database with full Cypher query support. It ac
 src/
 ├── index.ts       # Main entry, factory function (LeanGraph)
 ├── local.ts       # Local embedded SQLite client
-├── remote.ts      # Remote HTTP client
 ├── types.ts       # Shared types
 ├── parser.ts      # Cypher tokenizer & parser → AST
 ├── translator.ts  # AST → SQL translation
 ├── executor.ts    # Query execution (handles multi-phase queries)
 ├── db.ts          # SQLite wrapper (nodes/edges tables)
-├── routes.ts      # HTTP API endpoints
-├── server.ts      # Server startup
-├── auth.ts        # API key authentication
 ├── backup.ts      # Backup utilities
-├── cli.ts         # CLI entry point
-├── cli-helpers.ts # CLI utilities
 └── engine/        # Hybrid execution engine (experimental)
     ├── memory-graph.ts      # In-memory graph structure
     ├── subgraph-loader.ts   # SQL → memory loading
@@ -36,7 +30,6 @@ src/
 ```bash
 npm test               # Run all tests
 npm run build          # Build to dist/
-npm run dev            # Run server in dev mode
 npm run tck 'Return6|11'  # Run single TCK test
 npm run tck 'Match3' -- -l   # List matching TCK tests
 npm run tck 'Return6|11' -- --sql  # Show generated SQL

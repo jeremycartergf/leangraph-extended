@@ -33,11 +33,10 @@ LeanGraph is ideal for:
 ## Installation
 
 ```bash
-npm install leangraph-extended
-npm install -D better-sqlite3
+npm install -D leangraph-extended
 ```
 
-`better-sqlite3` is only needed for local and test modes. Production deployments using remote mode don't require it, keeping your `node_modules` lean and avoiding native rebuilds.
+LeanGraph is an embedded SQLite database (via `better-sqlite3`), intended as a lightweight Neo4j stand-in for tests and CI.
 
 ## Quick Start
 
@@ -63,7 +62,6 @@ db.close();
 | Mode       | `LEANGRAPH_MODE` | Behavior                                 |
 | ---------- | ---------------- | ---------------------------------------- |
 | **Local**  | unset or `local` | Embedded SQLite at `./data/{project}.db` |
-| **Remote** | `remote`         | HTTP connection to LeanGraph server      |
 | **Test**   | `test`           | In-memory SQLite (resets on restart)     |
 
 ### Local Mode (default)
@@ -74,26 +72,6 @@ Uses an embedded SQLite database. No server required.
 const db = await LeanGraph({ project: "myapp" });
 // Data persists at ./data/myapp.db
 ```
-
-### Remote Mode
-
-Your code can stay identical for local development and production. Just configure environment variables:
-
-**.env**
-
-```bash
-LEANGRAPH_MODE=remote
-LEANGRAPH_API_KEY=lg_xxx
-```
-
-```typescript
-// Same code works locally (dev) and remotely (production)
-const db = await LeanGraph({ project: "myapp" });
-```
-
-When `LEANGRAPH_MODE=remote` is set, LeanGraph automatically connects via HTTP instead of embedded LeanGraph.
-
-> **Tip:** Remote mode doesn't use `better-sqlite3`, so installing it as a dev dependency speeds up production deploys by skipping native module compilation.
 
 ### Test Mode
 
@@ -107,20 +85,16 @@ const db = await LeanGraph({ mode: "test", project: "myapp" });
 
 ```typescript
 interface LeanGraphOptions {
-  mode?: "local" | "remote" | "test";
+  mode?: "local" | "test";
   project?: string;
-  url?: string;
-  apiKey?: string;
   dataPath?: string;
 }
 ```
 
 | Option     | Environment Variable  | Default                  | Description                  |
 | ---------- | --------------------- | ------------------------ | ---------------------------- |
-| `mode`     | `LEANGRAPH_MODE`      | `"local"`                | `local`, `remote`, or `test` |
+| `mode`     | `LEANGRAPH_MODE`      | `"local"`                | `local` or `test`            |
 | `project`  | `LEANGRAPH_PROJECT`   | —                        | Project name (required)      |
-| `url`      | `LEANGRAPH_URL`       | `"https://leangraph.io"` | Server URL (remote mode)     |
-| `apiKey`   | `LEANGRAPH_API_KEY`   | —                        | API key (remote mode)        |
 | `dataPath` | `LEANGRAPH_DATA_PATH` | `"./data"`               | Data directory (local mode)  |
 
 Options passed to `LeanGraph()` take precedence over environment variables.
@@ -179,7 +153,7 @@ db.createEdge(sourceId, type, targetId, properties?): Promise<void>
 
 ### `db.health(): Promise<{ status: string; timestamp: string }>`
 
-Check server health. In development mode, always returns `{ status: 'ok', ... }`.
+Always returns `{ status: 'ok', ... }` (the database is embedded).
 
 ### `db.close(): void`
 
@@ -480,63 +454,6 @@ await db.execute('CREATE (u:User {email: "alice@example.com"})');
 await db.execute('CREATE (u:User {email: "alice@example.com"})');
 ```
 
-## Running the Server (Production)
-
-For production deployments, run a dedicated server:
-
-```bash
-# Start the server
-npx leangraph serve --port 3000 --data ./data
-
-# Or with custom host binding
-npx leangraph serve --port 3000 --host 0.0.0.0 --data ./data
-```
-
-### Creating Projects
-
-```bash
-# Create a new project (generates API key)
-npx leangraph create myapp --data ./data
-
-# Output:
-#   [created] production/myapp.db
-#   API Key: lg_abc123...
-```
-
-### CLI Reference
-
-```bash
-# Server
-leangraph serve [options]
-  -p, --port <port>     Port to listen on (default: 3000)
-  -d, --data <path>     Data directory (default: /var/data/leangraph)
-  -H, --host <host>     Host to bind to (default: localhost)
-  -b, --backup <path>   Backup directory (enables backup endpoints)
-
-# Project management
-leangraph create <project>   Create new project with API keys
-leangraph delete <project>   Delete project (use --force)
-leangraph list               List all projects
-
-# Environment management
-leangraph clone <project> --from <env> --to <env>   Copy between environments
-leangraph wipe <project> --env <env>                Clear environment database
-
-# Direct queries
-leangraph query <env> <project> "CYPHER"
-
-# Backup
-leangraph backup [options]
-  -o, --output <path>   Backup directory
-  -p, --project <name>  Backup specific project
-  --status              Show backup status
-
-# API keys
-leangraph apikey add <project>
-leangraph apikey list
-leangraph apikey remove <prefix>
-```
-
 ## Advanced Usage
 
 ### Direct Database Access
@@ -564,22 +481,6 @@ if (parseResult.success) {
 // Translate AST to SQL
 const translation = translate(parseResult.query, {});
 console.log(translation.statements);
-```
-
-### Running a Custom Server
-
-```typescript
-import { createServer } from "leangraph";
-import { serve } from "@hono/node-server";
-
-const { app, dbManager } = createServer({
-  dataPath: "./data",
-  apiKeys: {
-    "my-api-key": { project: "myapp", env: "production" },
-  },
-});
-
-serve({ fetch: app.fetch, port: 3000 });
 ```
 
 ## Known Limitations

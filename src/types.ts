@@ -9,33 +9,18 @@
  */
 export interface LeanGraphOptions {
   /**
-   * Connection mode.
+   * Storage mode.
    * - local: Embedded SQLite, persisted to disk
-   * - remote: HTTP connection to server
    * - test: Embedded SQLite, in-memory (resets on restart)
    * @default LEANGRAPH_MODE env var or 'local'
    */
-  mode?: 'local' | 'remote' | 'test';
-
-  /**
-   * Base URL of the LeanGraph server.
-   * Only used in remote mode.
-   * @default LEANGRAPH_URL env var or 'https://leangraph.io'
-   */
-  url?: string;
+  mode?: 'local' | 'test';
 
   /**
    * Project name. Used as the database filename in local mode.
    * @default LEANGRAPH_PROJECT env var (required)
    */
   project?: string;
-
-  /**
-   * API key for authentication.
-   * Only used in remote mode.
-   * @default LEANGRAPH_API_KEY env var
-   */
-  apiKey?: string;
 
   /**
    * Path for local data storage.
@@ -87,7 +72,7 @@ export type NodeResult = Record<string, unknown>;
 
 /**
  * GraphDB client interface.
- * Both local and remote clients implement this interface.
+ * The client returned by LeanGraph().
  */
 export interface LeanGraphClient {
   /**
@@ -154,8 +139,7 @@ export interface LeanGraphClient {
 
   /**
    * Check health.
-   * Local: always returns ok.
-   * Remote: calls the server health endpoint.
+   * Always returns ok (embedded database).
    */
   health(): Promise<HealthResponse>;
 

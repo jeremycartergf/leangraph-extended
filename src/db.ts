@@ -5,7 +5,7 @@ import { durationBetween } from "./duration-between";
 import { cypherRound } from "./round";
 import { jaroWinklerDistance } from "./jaro-winkler";
 
-// Lazy-loaded better-sqlite3 to avoid requiring it in remote mode
+// Lazy-loaded better-sqlite3 (gives a clear error if it isn't installed)
 let BetterSqlite3: any = null;
 
 /**
@@ -18,8 +18,7 @@ function getBetterSqlite3(): any {
       BetterSqlite3 = require("better-sqlite3");
     } catch (err) {
       throw new Error(
-        "better-sqlite3 is not installed. Install it with: npm install better-sqlite3\n" +
-          "Note: better-sqlite3 is only required for local/test mode. Remote mode does not need it.",
+        "better-sqlite3 is not installed. Install it with: npm install better-sqlite3",
       );
     }
   }

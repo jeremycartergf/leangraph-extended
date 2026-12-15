@@ -159,37 +159,9 @@ describe("LeanGraph Factory", () => {
     });
   });
 
-  describe("Remote Mode Detection", () => {
+  describe("Mode Detection", () => {
     afterEach(() => {
       vi.unstubAllEnvs();
-    });
-
-    it("should use remote client when mode is remote", async () => {
-      // Remote client will fail to connect, but we can verify it tries HTTP
-      const db = await LeanGraph({
-        mode: "remote",
-        url: "http://localhost:99999", // non-existent server
-        project: "test",
-      });
-
-      // This should fail because it tries to make HTTP request
-      await expect(db.query("MATCH (n) RETURN n")).rejects.toThrow();
-
-      db.close();
-    });
-
-    it("should use remote client when LEANGRAPH_MODE is remote", async () => {
-      vi.stubEnv("LEANGRAPH_MODE", "remote");
-
-      const db = await LeanGraph({
-        url: "http://localhost:99999",
-        project: "test",
-      });
-
-      // This should fail because it tries to make HTTP request
-      await expect(db.query("MATCH (n) RETURN n")).rejects.toThrow();
-
-      db.close();
     });
 
     it("should use local client by default", async () => {

@@ -1,7 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { parse } from "../src/parser";
-import { createApp } from "../src/routes";
-import { DatabaseManager } from "../src/db";
 import { createTestClient, TestClient } from "./utils";
 
 /**
@@ -235,106 +233,6 @@ describe("Security Tests", () => {
         // Prototype pollution should not have occurred
         expect(({} as any).admin).toBeUndefined();
       }
-    });
-  });
-
-  describe("HTTP Layer Security", () => {
-    let dbManager: DatabaseManager;
-    let app: ReturnType<typeof createApp>;
-
-    beforeEach(() => {
-      dbManager = new DatabaseManager(":memory:");
-      app = createApp(dbManager);
-    });
-
-    afterEach(() => {
-      dbManager.closeAll();
-    });
-
-    async function request(
-      method: string,
-      path: string,
-      body?: unknown
-    ): Promise<{ status: number; json: any }> {
-      const req = new Request(`http://localhost${path}`, {
-        method,
-        headers: body ? { "Content-Type": "application/json" } : undefined,
-        body: body ? JSON.stringify(body) : undefined,
-      });
-
-      const res = await app.fetch(req);
-      const json = await res.json();
-      return { status: res.status, json };
-    }
-
-    it("rejects path traversal in project names", async () => {
-      const maliciousNames = [
-        "../../../etc/passwd",
-        "..\\..\\windows\\system32",
-        "project/../../../secret",
-        "project%2F..%2F..%2Fsecret",
-        "project\x00.db",
-      ];
-
-      for (const name of maliciousNames) {
-        const { status } = await request("POST", `/query/${encodeURIComponent(name)}`, {
-          cypher: "MATCH (n) RETURN n",
-        });
-
-        // Should either work safely or reject
-        // The key is it shouldn't access files outside the data directory
-        expect(status).toBeLessThan(500); // No server errors
-      }
-    });
-
-    it("handles malformed JSON gracefully", async () => {
-      const req = new Request("http://localhost/query/myproject", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: '{"cypher": "MATCH (n) RETURN n"', // Missing closing brace
-      });
-
-      const res = await app.fetch(req);
-      expect(res.status).toBe(400);
-
-      const json = await res.json();
-      expect(json.success).toBe(false);
-    });
-
-    it("handles extremely large payloads", async () => {
-      const largeString = "x".repeat(1000000); // 1MB string
-
-      const { status, json } = await request("POST", "/query/myproject", {
-        cypher: `CREATE (n:Test {data: '${largeString}'})`,
-      });
-
-      // Should either work or fail gracefully
-      expect(status).toBeLessThan(500);
-    });
-
-    it("handles null bytes in input", async () => {
-      const { status, json } = await request("POST", "/query/myproject", {
-        cypher: "MATCH (n) RETURN n\x00; DROP TABLE nodes;",
-      });
-
-      // Should handle gracefully
-      expect(status).toBeLessThan(500);
-    });
-
-    it("rejects requests with excessively deep nesting", async () => {
-      // Create deeply nested object
-      let nested: any = { value: "deep" };
-      for (let i = 0; i < 100; i++) {
-        nested = { level: nested };
-      }
-
-      const { status } = await request("POST", "/query/myproject", {
-        cypher: "CREATE (n:Test {data: $d})",
-        params: { d: nested },
-      });
-
-      // Should handle without crashing
-      expect(status).toBeLessThan(500);
     });
   });
 

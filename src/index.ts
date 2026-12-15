@@ -1,7 +1,7 @@
 // LeanGraph - Unified Package
 // A lightweight graph database with Cypher query support, powered by SQLite.
 
-import { createRemoteClient } from './remote';
+import { createLocalClient } from './local';
 import type { LeanGraphOptions, LeanGraphClient } from './types';
 import pkg = require('../package.json');
 
@@ -61,17 +61,9 @@ export type {
   QueryResponse as ServerQueryResponse,
 } from './executor';
 
-// Routes / Server
-export { createApp, createServer } from './routes';
-export type { QueryRequest, ServerOptions } from './routes';
-
 // Backup
 export { BackupManager } from './backup';
 export type { BackupResult, BackupStatus, BackupAllOptions } from './backup';
-
-// Auth
-export { ApiKeyStore, authMiddleware, generateApiKey } from './auth';
-export type { ApiKeyConfig, ValidationResult, KeyInfo } from './auth';
 
 // Hybrid Engine (experimental)
 export { MemoryGraph, SubgraphLoader, HybridExecutor } from './engine/index';
@@ -116,26 +108,9 @@ export async function LeanGraph(
 ): Promise<LeanGraphClient> {
   const mode =
     options.mode ??
-    (process.env.LEANGRAPH_MODE as 'local' | 'remote' | 'test') ??
+    (process.env.LEANGRAPH_MODE as 'local' | 'test' | undefined) ??
     'local';
-
-  if (mode === 'remote') {
-    return createRemoteClient(options);
-  } else {
-    // local or test - lazy-load to avoid requiring better-sqlite3 when not needed
-    try {
-      const { createLocalClient } = await import('./local');
-      return createLocalClient({ ...options, mode });
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('better-sqlite3')) {
-        throw new Error(
-          'Local/test mode requires better-sqlite3. Install it with: npm install better-sqlite3\n' +
-            'Or set LEANGRAPH_MODE=remote to use remote mode instead.',
-        );
-      }
-      throw err;
-    }
-  }
+  return createLocalClient({ ...options, mode });
 }
 
 // Default export
