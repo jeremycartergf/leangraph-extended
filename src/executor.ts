@@ -10,6 +10,7 @@ function escSqlStr(s: string | undefined): string {
 
 import { percentile } from './percentile';
 import { cypherRound } from './round';
+import { jaroWinklerDistance } from './jaro-winkler';
 import {
   parse,
   Query,
@@ -7504,19 +7505,8 @@ export class Executor {
           .join(delimiter);
       }
 
-      case 'APOC.TEXT.JAROWINKLERDISTANCE': {
-        const left = args[0];
-        const right = args[1];
-        if (
-          left === null ||
-          left === undefined ||
-          right === null ||
-          right === undefined
-        ) {
-          return null;
-        }
-        return this.jaroWinklerDistance(String(left), String(right));
-      }
+      case 'APOC.TEXT.JAROWINKLERDISTANCE':
+        return jaroWinklerDistance(args[0], args[1]);
 
       case 'APOC.MAP.REMOVEKEYS': {
         const map = this.toMapValue(args[0]);
@@ -7738,54 +7728,6 @@ export class Executor {
       }
     }
     return value;
-  }
-
-  private jaroWinklerDistance(left: string, right: string): number {
-    if (left === right) return 1;
-    if (!left.length || !right.length) return 0;
-
-    const matchDistance = Math.max(
-      Math.floor(Math.max(left.length, right.length) / 2) - 1,
-      0,
-    );
-    const leftMatches = new Array<boolean>(left.length).fill(false);
-    const rightMatches = new Array<boolean>(right.length).fill(false);
-
-    let matches = 0;
-    for (let i = 0; i < left.length; i++) {
-      const start = Math.max(0, i - matchDistance);
-      const end = Math.min(i + matchDistance + 1, right.length);
-      for (let j = start; j < end; j++) {
-        if (rightMatches[j]) continue;
-        if (left[i] !== right[j]) continue;
-        leftMatches[i] = true;
-        rightMatches[j] = true;
-        matches++;
-        break;
-      }
-    }
-
-    if (matches === 0) return 0;
-
-    let transpositions = 0;
-    let k = 0;
-    for (let i = 0; i < left.length; i++) {
-      if (!leftMatches[i]) continue;
-      while (!rightMatches[k]) k++;
-      if (left[i] !== right[k]) transpositions++;
-      k++;
-    }
-    transpositions /= 2;
-
-    const m = matches;
-    const jaro =
-      (m / left.length + m / right.length + (m - transpositions) / m) / 3;
-
-    let prefix = 0;
-    const maxPrefix = Math.min(4, left.length, right.length);
-    while (prefix < maxPrefix && left[prefix] === right[prefix]) prefix++;
-
-    return jaro + prefix * 0.1 * (1 - jaro);
   }
 
   /**

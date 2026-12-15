@@ -3,6 +3,7 @@ import * as nodePath from "path";
 import { percentile } from "./percentile";
 import { durationBetween } from "./duration-between";
 import { cypherRound } from "./round";
+import { jaroWinklerDistance } from "./jaro-winkler";
 
 // Lazy-loaded better-sqlite3 to avoid requiring it in remote mode
 let BetterSqlite3: any = null;
@@ -1218,67 +1219,11 @@ function registerJavascriptFunctions(
     },
   );
 
+  // apoc.text.jaroWinklerDistance - see jaro-winkler.ts
   db.function(
     "apoc_text_jarowinklerdistance",
     { deterministic: true },
-    (leftRaw: unknown, rightRaw: unknown) => {
-      if (
-        leftRaw === null ||
-        leftRaw === undefined ||
-        rightRaw === null ||
-        rightRaw === undefined
-      )
-        return null;
-
-      const s1 = String(leftRaw);
-      const s2 = String(rightRaw);
-      if (s1 === s2) return 1;
-      if (s1.length === 0 || s2.length === 0) return 0;
-
-      const matchDistance = Math.max(
-        Math.floor(Math.max(s1.length, s2.length) / 2) - 1,
-        0,
-      );
-      const s1Matches = new Array(s1.length).fill(false);
-      const s2Matches = new Array(s2.length).fill(false);
-
-      let matches = 0;
-      for (let i = 0; i < s1.length; i++) {
-        const start = Math.max(0, i - matchDistance);
-        const end = Math.min(i + matchDistance + 1, s2.length);
-        for (let j = start; j < end; j++) {
-          if (s2Matches[j]) continue;
-          if (s1[i] !== s2[j]) continue;
-          s1Matches[i] = true;
-          s2Matches[j] = true;
-          matches++;
-          break;
-        }
-      }
-
-      if (matches === 0) return 0;
-
-      let transpositions = 0;
-      let k = 0;
-      for (let i = 0; i < s1.length; i++) {
-        if (!s1Matches[i]) continue;
-        while (!s2Matches[k]) k++;
-        if (s1[i] !== s2[k]) transpositions++;
-        k++;
-      }
-      transpositions = transpositions / 2;
-
-      const m = matches;
-      const jaro =
-        (m / s1.length + m / s2.length + (m - transpositions) / m) / 3;
-
-      let prefix = 0;
-      const maxPrefix = Math.min(4, Math.min(s1.length, s2.length));
-      while (prefix < maxPrefix && s1[prefix] === s2[prefix]) prefix++;
-
-      const scaling = 0.1;
-      return jaro + prefix * scaling * (1 - jaro);
-    },
+    (left: unknown, right: unknown) => jaroWinklerDistance(left, right),
   );
 
   db.function(
