@@ -9623,8 +9623,40 @@ export class Translator {
             // Use SQLite's NULLIF + CAST pattern to return NULL for invalid conversions
             // SQLite returns 0 for invalid string casts, so we use a subquery to handle this
             // For simple cases, CAST works; for complex cases we use IIF (SQLite 3.32+)
+            // Booleans (literals, parameters, predicates) arrive as 'true'/'false'
+            // text and convert to 1/0; the string 'true' stays null, as in Neo4j
+            let typedArg = expr.args[0];
+            for (let i = 0; i < 10 && typedArg.type === 'variable'; i++) {
+              const aliased = this.lookupWithAliasExpression(
+                typedArg.variable!,
+                0,
+              );
+              if (!aliased || aliased === typedArg) break;
+              typedArg = aliased;
+            }
+            const predicateTypes = [
+              'comparison',
+              'listPredicate',
+              'labelPredicate',
+              'in',
+              'stringOp',
+              'existsPattern',
+              'regexMatch',
+            ];
+            const argIsBoolean =
+              this.getCypherTypeForExpression(typedArg) === 'boolean' ||
+              predicateTypes.includes(typedArg.type) ||
+              (typedArg.type === 'unary' && typedArg.operator === 'NOT') ||
+              (typedArg.type === 'binary' &&
+                ['AND', 'OR', 'XOR', '=', '<>', '<', '>', '<=', '>='].includes(
+                  String(typedArg.operator).toUpperCase(),
+                )) ||
+              argResult.sql.startsWith('cypher_to_json_bool(');
+            const booleanCase = argIsBoolean
+              ? ` WHEN v IN ('true', 1) THEN 1 WHEN v IN ('false', 0) THEN 0`
+              : '';
             return {
-              sql: `(SELECT CASE WHEN v IS NULL THEN NULL WHEN typeof(v) IN ('integer', 'real') THEN CAST(v AS INTEGER) WHEN typeof(v) = 'text' AND v GLOB '[+-][0-9]*' THEN CAST(CAST(v AS REAL) AS INTEGER) WHEN typeof(v) = 'text' AND v GLOB '[0-9]*' THEN CAST(CAST(v AS REAL) AS INTEGER) ELSE NULL END FROM (SELECT ${argResult.sql} AS v))`,
+              sql: `(SELECT CASE WHEN v IS NULL THEN NULL${booleanCase} WHEN typeof(v) IN ('integer', 'real') THEN CAST(v AS INTEGER) WHEN typeof(v) = 'text' AND v GLOB '[+-][0-9]*' THEN CAST(CAST(v AS REAL) AS INTEGER) WHEN typeof(v) = 'text' AND v GLOB '[0-9]*' THEN CAST(CAST(v AS REAL) AS INTEGER) ELSE NULL END FROM (SELECT ${argResult.sql} AS v))`,
               tables,
               params,
             };
